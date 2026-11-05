@@ -1,83 +1,76 @@
-//! Клавиши приложения.
+//! Application keys.
 //!
-//! Клавиши собраны в таблице: подсказки интерфейса строятся из неё, поэтому
-//! в переводах нет названий клавиш и переназначение клавиш не требует
-//! правки текстов.
+//! Keys are collected in a table: interface hints are built from it, so
+//! translations don't contain key names and key rebinding doesn't require
+//! text changes.
 //!
-//! Буквы сравниваются без учёта регистра — включённый Caps Lock не должен
-//! ломать управление.
+//! Letters are compared case-insensitively — enabled Caps Lock shouldn't
+//! break control.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Действия приложения.
+/// Application actions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
-    /// Следующая панель.
+    /// Next panel.
     FocusNext,
-    /// Предыдущая панель.
+    /// Previous panel.
     FocusPrev,
-    /// Перемещение по списку.
+    /// List navigation.
     Navigate,
-    /// Добавить ключ или язык — по выбранной панели.
+    /// Add key or language — depending on the selected panel.
     Add,
-    /// Удалить ключ или язык — по выбранной панели.
+    /// Delete key or language — depending on the selected panel.
     Delete,
-    /// Переименовать ключ или язык — по выбранной панели.
+    /// Rename key or language — depending on the selected panel.
     Rename,
-    /// Править перевод.
+    /// Edit translation.
     Edit,
-    /// Подтвердить ввод.
+    /// Confirm input.
     Apply,
-    /// Свернуть/развернуть группу ключей.
+    /// Collapse/expand key group.
     ToggleGroup,
-    /// Свернуть/развернуть все группы.
+    /// Collapse/expand all groups.
     ToggleAllGroups,
-    /// Поменять порядок панелей.
+    /// Change panel order.
     ToggleOrder,
-    /// Копия встроенного каталога локализации.
+    /// Copy of built-in localization catalog.
     Duplicate,
-    /// Сортировка по алфавиту.
-    SortAlpha,
-    /// Сортировка по длине.
-    SortLength,
-    /// Обратный порядок сортировки.
-    SortReverse,
-    /// Сначала не переведённые.
-    SortMissing,
-    /// Сохранить: выбор пути и формата.
+    /// Save: choose path and format.
     Save,
-    /// Открыть каталог или файл локализации.
+    /// Open localization catalog or file.
     Open,
-    /// Поиск в выбранной панели.
+    /// Search in the selected panel.
     Search,
-    /// Сменить формат файла в диалоге сохранения.
+    /// Change file format in save dialog.
     CycleFormat,
-    /// Язык интерфейса.
+    /// Interface language.
     SwitchLanguage,
-    /// Новый пустой редактор.
+    /// New empty editor.
     NewEditor,
-    /// Выход.
+    /// Exit.
     Quit,
-    /// Подтверждение: да.
+    /// Confirmation: yes.
     Yes,
-    /// Подтверждение: нет.
+    /// Confirmation: no.
     No,
-    /// Отмена.
+    /// Cancel.
     Cancel,
-    /// Показать/скрыть комментарии.
-    ToggleComments,
+    /// Sort settings panel.
+    SortPanel,
 }
 
-/// Сочетание клавиш.
+/// Key combination.
 #[derive(Clone, Copy)]
 pub struct Chord {
     pub code: KeyCode,
-    /// Требуемые модификаторы: битовая маска `SHIFT | CONTROL`.
+    /// Required modifiers: bitmask `SHIFT | CONTROL`.
     pub modifiers: u8,
 }
 
 const SHIFT: u8 = 0b0000_0001;
 const CONTROL: u8 = 0b0000_0010;
+const ALT: u8 = 0b0000_0100;
 
 const fn plain(code: KeyCode) -> Chord {
     Chord { code, modifiers: 0 }
@@ -90,17 +83,38 @@ const fn ctrl(code: KeyCode) -> Chord {
     }
 }
 
+#[allow(dead_code)]
+const fn shift(code: KeyCode) -> Chord {
+    Chord {
+        code,
+        modifiers: SHIFT,
+    }
+}
+
+#[allow(dead_code)]
+const fn alt(code: KeyCode) -> Chord {
+    Chord {
+        code,
+        modifiers: ALT,
+    }
+}
+
 impl Chord {
     fn matches(self, event: &KeyEvent) -> bool {
         let has_ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let has_shift = event.modifiers.contains(KeyModifiers::SHIFT);
+        let has_alt = event.modifiers.contains(KeyModifiers::ALT);
         let want_ctrl = self.modifiers & CONTROL != 0;
         let want_shift = self.modifiers & SHIFT != 0;
+        let want_alt = self.modifiers & ALT != 0;
         if has_ctrl != want_ctrl {
             return false;
         }
-        // Shift у сочетаний с Ctrl — часть сочетания, у обычных букв его нет
-        // (Caps Lock сдвигает регистр, но не модификатор).
+        if has_alt != want_alt {
+            return false;
+        }
+        // Shift in combinations with Ctrl is part of the combination, for regular letters it's absent
+        // (Caps Lock changes case but not modifier).
         if want_ctrl && has_shift != want_shift {
             return false;
         }
@@ -111,29 +125,29 @@ impl Chord {
     }
 }
 
-/// Действие, его клавиши и символы клавиш для подсказок.
+/// Action, its keys and key symbols for hints.
 pub struct Binding {
     pub action: Action,
     pub keys: &'static [Chord],
-    /// Символы клавиш для подсказки. Это часть интерфейса, а не перевод:
-    /// текст подсказки лежит в отдельной строке перевода.
+    /// Key symbols for the hint. This is part of the interface, not a translation:
+    /// hint text is in a separate translation string.
     pub hint: &'static str,
 }
 
-const NAV_UP: &[Chord] = &[plain(KeyCode::Up), plain(KeyCode::Char('k'))];
+const NAV_UP: &[Chord] = &[plain(KeyCode::Up)];
 
-const NAV_DOWN: &[Chord] = &[plain(KeyCode::Down), plain(KeyCode::Char('j'))];
+const NAV_DOWN: &[Chord] = &[plain(KeyCode::Down)];
 
 pub const BINDINGS: &[Binding] = &[
     Binding {
         action: Action::FocusNext,
-        keys: &[plain(KeyCode::Right)],
-        hint: "→",
+        keys: &[plain(KeyCode::Tab), plain(KeyCode::Right)],
+        hint: "-> Tab",
     },
     Binding {
         action: Action::FocusPrev,
-        keys: &[plain(KeyCode::Left)],
-        hint: "←",
+        keys: &[plain(KeyCode::BackTab), plain(KeyCode::Left)],
+        hint: "<- Shift+Tab",
     },
     Binding {
         action: Action::Navigate,
@@ -177,8 +191,8 @@ pub const BINDINGS: &[Binding] = &[
     },
     Binding {
         action: Action::ToggleOrder,
-        keys: &[plain(KeyCode::Tab)],
-        hint: "Tab",
+        keys: &[plain(KeyCode::Char('v'))],
+        hint: "v",
     },
     Binding {
         action: Action::Duplicate,
@@ -186,24 +200,9 @@ pub const BINDINGS: &[Binding] = &[
         hint: "Ctrl+D",
     },
     Binding {
-        action: Action::SortAlpha,
+        action: Action::SortPanel,
         keys: &[plain(KeyCode::Char('1'))],
         hint: "1",
-    },
-    Binding {
-        action: Action::SortLength,
-        keys: &[plain(KeyCode::Char('2'))],
-        hint: "2",
-    },
-    Binding {
-        action: Action::SortReverse,
-        keys: &[plain(KeyCode::Char('3'))],
-        hint: "3",
-    },
-    Binding {
-        action: Action::SortMissing,
-        keys: &[plain(KeyCode::Char('4'))],
-        hint: "4",
     },
     Binding {
         action: Action::Save,
@@ -217,8 +216,8 @@ pub const BINDINGS: &[Binding] = &[
     },
     Binding {
         action: Action::Search,
-        keys: &[ctrl(KeyCode::Char('f'))],
-        hint: "Ctrl+F",
+        keys: &[plain(KeyCode::Char('f'))],
+        hint: "f",
     },
     Binding {
         action: Action::CycleFormat,
@@ -255,14 +254,9 @@ pub const BINDINGS: &[Binding] = &[
         keys: &[plain(KeyCode::Esc)],
         hint: "Esc",
     },
-    Binding {
-        action: Action::ToggleComments,
-        keys: &[plain(KeyCode::Char('c'))],
-        hint: "c",
-    },
 ];
 
-/// Символы клавиш действия для подсказок.
+/// Action key symbols for hints.
 pub fn hint(action: Action) -> &'static str {
     BINDINGS
         .iter()
@@ -271,7 +265,7 @@ pub fn hint(action: Action) -> &'static str {
         .unwrap_or("")
 }
 
-/// Нажата ли клавиша действия.
+/// Is the action key pressed.
 pub fn matches(action: Action, event: &KeyEvent) -> bool {
     BINDINGS
         .iter()
@@ -279,7 +273,7 @@ pub fn matches(action: Action, event: &KeyEvent) -> bool {
         .is_some_and(|b| b.keys.iter().any(|k| k.matches(event)))
 }
 
-/// Направление перемещения по списку.
+/// List movement direction.
 pub fn nav_delta(event: &KeyEvent) -> Option<i32> {
     if NAV_UP.iter().any(|k| k.matches(event)) {
         Some(-1)

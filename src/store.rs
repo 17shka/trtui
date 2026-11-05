@@ -38,29 +38,29 @@ pub enum StoreError {
     NoTarget,
 }
 
-/// Формат файла локализации.
+/// Localization file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// Каталог с файлом на язык: `en.yml`, `ru.yml` — формат rust-i18n по умолчанию.
+    /// Directory with per-language file: `en.yml`, `ru.yml` — default rust-i18n format.
     YmlV1,
-    /// Один файл YAML со всеми языками (`_version: 2`).
+    /// Single YAML file with all languages (`_version: 2`).
     YmlV2,
-    /// Каталог с файлом на язык: `en.toml`, `ru.toml`.
+    /// Directory with per-language file: `en.toml`, `ru.toml`.
     TomlV1,
-    /// Один файл TOML со всеми языками (`_version: 2`).
+    /// Single TOML file with all languages (`_version: 2`).
     TomlV2,
-    /// Каталог с файлом на язык: `en.json`, `ru.json`.
+    /// Directory with per-language file: `en.json`, `ru.json`.
     JsonV1,
-    /// Один файл JSON со всеми языками (`_version: 2`).
+    /// Single JSON file with all languages (`_version: 2`).
     JsonV2,
-    /// Каталог с файлом на язык: `en.ftl`, `ru.ftl` — Fluent формат.
+    /// Directory with per-language file: `en.ftl`, `ru.ftl` — Fluent format.
     FtlV1,
-    /// Один CSV файл со всеми языками (ключ, язык1, язык2, …).
+    /// Single CSV file with all languages (key, lang1, lang2, …).
     CsvV1,
 }
 
 impl Format {
-    /// Все форматы — в порядке показа в диалоге.
+    /// All formats — in dialog display order.
     pub const ALL: &'static [Format] = &[
         Format::YmlV1,
         Format::YmlV2,
@@ -72,7 +72,7 @@ impl Format {
         Format::CsvV1,
     ];
 
-    /// Расширение файла для формата.
+    /// File extension for the format.
     pub fn extension(self) -> &'static str {
         match self {
             Format::YmlV1 | Format::YmlV2 => "yml",
@@ -83,7 +83,7 @@ impl Format {
         }
     }
 
-    /// Короткое имя для отображения в первом столбце таблицы форматов.
+    /// Short name for display in the first column of the formats table.
     pub fn short_name(self) -> &'static str {
         match self {
             Format::YmlV1 => "YML v1",
@@ -97,7 +97,7 @@ impl Format {
         }
     }
 
-    /// Один файл со всеми языками или каталог с файлом на язык.
+    /// Single file with all languages or directory with per-language files.
     pub fn is_combined(self) -> bool {
         matches!(
             self,
@@ -105,7 +105,7 @@ impl Format {
         )
     }
 
-    /// Формат по расширению пути и наличию `_version`.
+    /// Format from path extension and presence of `_version`.
     pub fn detect(path: &Path, combined: bool) -> Format {
         let ext = path
             .extension()
@@ -125,12 +125,12 @@ impl Format {
     }
 }
 
-/// Куда и в каком виде сохранять переводы.
+/// Where and in what form to save translations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// Каталог с файлом на язык.
+    /// Directory with per-language file.
     Dir(PathBuf),
-    /// Один файл со всеми языками.
+    /// Single file with all languages.
     File(PathBuf),
 }
 
@@ -143,28 +143,24 @@ impl Target {
 }
 
 pub struct Store {
-    /// Куда сохранять. `None` — файл ещё не выбран.
+    /// Where to save. `None` — file not yet chosen.
     pub target: Option<Target>,
-    /// Формат записи.
+    /// Write format.
     pub format: Format,
     pub langs: Vec<String>,
     pub keys: Vec<String>,
-    /// ключ -> (язык -> перевод)
+    /// key -> (language -> translation)
     pub trs: BTreeMap<String, BTreeMap<String, String>>,
-    /// ключ -> (язык -> комментарий)
-    pub comments: BTreeMap<String, BTreeMap<String, String>>,
-    /// Исходное дерево YAML каждого языка. Оно переживает сохранение: вложенность
-    /// и порядок ключей в чужих файлах не ломаются.
+    /// Original YAML tree for each language. Survives saving: nesting and key order in other files are not broken.
     trees: BTreeMap<String, Mapping>,
-    /// Файлы, из которых загружены данные. При сохранении файлы языков,
-    /// которых больше нет (удалён или переименован), удаляются.
+    /// Files data was loaded from. When saving, language files that no longer exist (deleted or renamed) are removed.
     loaded: Vec<PathBuf>,
-    /// Каталог создан с нуля: ключи и языки записываются в отсортированном виде.
+    /// Catalog created from scratch: keys and languages are written in sorted order.
     pub is_new: bool,
 }
 
 impl Store {
-    /// Путь — каталог с файлами `en.yml`, `ru.yml`, … либо одиночный файл.
+    /// Path — directory with `en.yml`, `ru.yml`, … files or a single file.
     pub fn load(path: PathBuf, default_langs: &[String]) -> Result<Store, StoreError> {
         if path.is_dir() {
             Self::load_dir(path, default_langs)
@@ -175,7 +171,7 @@ impl Store {
         }
     }
 
-    /// Пустой каталог без выбранного файла.
+    /// Empty directory without a chosen file.
     pub fn untitled(langs: &[String]) -> Store {
         Store {
             target: None,
@@ -183,14 +179,13 @@ impl Store {
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
-            comments: BTreeMap::new(),
             trees: BTreeMap::new(),
             loaded: Vec::new(),
             is_new: true,
         }
     }
 
-    /// Новый каталог по указанному пути.
+    /// New catalog at the specified path.
     pub fn fresh(path: PathBuf, langs: &[String]) -> Store {
         let is_file = path.extension().is_some_and(|e| {
             e == "yml" || e == "yaml" || e == "toml" || e == "json" || e == "ftl" || e == "csv"
@@ -205,14 +200,13 @@ impl Store {
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
-            comments: BTreeMap::new(),
             trees: BTreeMap::new(),
             loaded: Vec::new(),
             is_new: true,
         }
     }
 
-    /// Путь к каталогу или файлу с переводами.
+    /// Path to directory or file with translations.
     pub fn path(&self) -> Option<&Path> {
         self.target.as_ref().map(|target| target.path())
     }
@@ -234,25 +228,22 @@ impl Store {
                 path: path.clone(),
                 source,
             })?;
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let file_comments = extract_comments(&text, ext);
+            let _ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if text.trim().is_empty() {
                 continue;
             }
             let mapping = parse_value(&path, &text)?;
             if mapping_has_version(&mapping) {
-                // Комбинированный файл (_version: 2) внутри каталога — поглощаем
-                // и при сохранении перезаписываем файлами по языкам.
+                // Combined file (_version: 2) inside a directory — absorb it and overwrite with per-language files on save.
                 merge_combined(&mut store, &mapping);
             } else {
                 let lang = file_lang(&path);
-                merge_per_locale(&mut store, &lang, &mapping, &file_comments);
+                merge_per_locale(&mut store, &lang, &mapping);
             }
             store.loaded.push(path);
         }
 
-        // Языки каталога определяются по его файлам; запасные — только для
-        // пустого каталога.
+        // Catalog languages are determined by its files; fallback languages only for empty catalog.
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
         }
@@ -265,8 +256,7 @@ impl Store {
             path: path.clone(),
             source,
         })?;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let file_comments = extract_comments(&text, ext);
+        let _ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if text.trim().is_empty() {
             return Ok(Self::fresh(path, default_langs));
         }
@@ -276,9 +266,9 @@ impl Store {
         if mapping_has_version(&mapping) {
             merge_combined(&mut store, &mapping);
         } else {
-            // Одиночный файл без _version — файл одного языка (en.yml).
+            // Single file without _version — single-language file (en.yml).
             let lang = file_lang(&path);
-            merge_per_locale(&mut store, &lang, &mapping, &file_comments);
+            merge_per_locale(&mut store, &lang, &mapping);
         }
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
@@ -287,7 +277,7 @@ impl Store {
         Ok(store)
     }
 
-    /// Сохраняет в другой файл или в другом формате.
+    /// Saves to another file or in another format.
     pub fn save_as(&mut self, path: PathBuf, format: Format) -> Result<(), StoreError> {
         self.target = Some(if format.is_combined() {
             Target::File(path)
@@ -295,12 +285,12 @@ impl Store {
             Target::Dir(path)
         });
         self.format = format;
-        // Файлы прежнего каталога больше не имеют отношения к новому.
+        // Files from the old directory are no longer related to the new one.
         self.loaded.clear();
         self.save()
     }
 
-    /// Сохраняет переводы в выбранный формат.
+    /// Saves translations in the selected format.
     pub fn save(&self) -> Result<(), StoreError> {
         let Some(target) = &self.target else {
             return Err(StoreError::NoTarget);
@@ -327,7 +317,7 @@ impl Store {
                     let path = dir.join(format!("{lang}.{ext}"));
                     write_value(&path, &Value::Mapping(self.lang_tree(lang)), self.format)?;
                 }
-                // Файлы языков, которых больше нет, удаляются.
+                // Language files that no longer exist are removed.
                 for path in &self.loaded {
                     let gone = path
                         .file_stem()
@@ -345,11 +335,11 @@ impl Store {
         }
     }
 
-    /// Дерево языка: исходная структура файла с актуальными переводами.
+    /// Language tree: original file structure with current translations.
     fn lang_tree(&self, lang: &str) -> Mapping {
         let mut tree = self.trees.get(lang).cloned().unwrap_or_default();
 
-        // Листья, которых больше нет в модели, убираем.
+        // Remove leaves no longer in the model.
         let mut leaves = Vec::new();
         collect_strings(&tree, "", &mut leaves);
         for (path, _) in leaves {
@@ -358,7 +348,7 @@ impl Store {
             }
         }
 
-        // Переводы записываем на свои места.
+        // Write translations to their places.
         for key in &self.keys {
             match self.trs.get(key).and_then(|trs| trs.get(lang)) {
                 Some(text) => set_path(&mut tree, key, text),
@@ -372,20 +362,7 @@ impl Store {
         self.trs.get(key)?.get(lang).map(|s| s.as_str())
     }
 
-    /// Комментарий к ключу на языке.
-    pub fn comment(&self, key: &str, lang: &str) -> Option<&str> {
-        self.comments.get(key)?.get(lang).map(|s| s.as_str())
-    }
-
-    /// Установить комментарий к ключу на языке.
-    pub fn set_comment(&mut self, key: &str, lang: &str, value: &str) {
-        self.comments
-            .entry(key.to_string())
-            .or_default()
-            .insert(lang.to_string(), value.to_string());
-    }
-
-    /// Сколько ключей переведено на этот язык.
+    /// How many keys are translated into this language.
     pub fn translated_count(&self, lang: &str) -> usize {
         self.keys
             .iter()
@@ -393,7 +370,7 @@ impl Store {
             .count()
     }
 
-    /// Код языка годится для имени файла `{lang}.yml`.
+    /// Language code is suitable for file name `{lang}.yml`.
     pub fn valid_lang(&self, lang: &str) -> bool {
         !lang.is_empty()
             && lang != "_version"
@@ -402,18 +379,17 @@ impl Store {
             && !lang.contains(['/', '\\'])
     }
 
-    /// Добавляет ключ; переводом по умолчанию становится текст ключа
-    /// (для ключей с точками — последний сегмент пути).
+    /// Adds a key; default translation is the key text (for dotted keys — last path segment).
     pub fn add_key(&mut self, text: &str) -> bool {
         if self.keys.iter().any(|k| k == text) {
             return false;
         }
         let entry = self.trs.entry(text.to_string()).or_default();
         for lang in &self.langs {
-            entry.entry(lang.clone()).or_insert_with(String::new);
+            entry.entry(lang.clone()).or_default();
         }
         if self.is_new {
-            // Каталог с нуля сразу упорядочен: ключи идут по алфавиту и длине.
+            // Catalog from scratch is immediately ordered: keys go alphabetically and by length.
             let pos = self
                 .keys
                 .iter()
@@ -446,7 +422,14 @@ impl Store {
         self.trs.remove(key);
     }
 
-    /// Добавляет язык; переводами по умолчанию становятся тексты ключей.
+    /// Remove all keys under a group path and their translations.
+    pub fn remove_group(&mut self, path: &str) {
+        let prefix = format!("{path}.");
+        self.keys.retain(|k| !k.starts_with(&prefix));
+        self.trs.retain(|k, _| !k.starts_with(&prefix));
+    }
+
+    /// Adds a language; default translations are key texts.
     pub fn add_lang(&mut self, lang: &str) -> bool {
         if self.langs.iter().any(|l| l == lang) {
             return false;
@@ -488,7 +471,7 @@ impl Store {
 
     pub fn set_translation(&mut self, key: &str, lang: &str, value: &str) {
         if !self.keys.iter().any(|k| k == key) {
-            // Перевод несуществующего ключа добавляет и сам ключ.
+            // Translation for a non-existent key also adds the key itself.
             self.add_key(key);
         }
         if value.is_empty() {
@@ -503,128 +486,11 @@ impl Store {
         }
     }
 }
-/// Извлекает комментарии из текста файла локализации.
-/// Комментарии — строки, начинающиеся с `#`, которые идут непосредственно перед ключом.
-/// Символ комментария для формата файла.
-fn comment_char(ext: &str) -> Option<&'static str> {
-    match ext {
-        "yml" | "yaml" | "toml" | "ftl" => Some("#"),
-        "json" => Some("//"),
-        _ => None,
-    }
-}
-
-/// Извлекает комментарии из текста файла локализации.
-/// Поддерживает `#` (YAML/TOML/FTL), `//` (JSON) и блочные `/* */` (JSON/FTL).
-fn extract_comments(text: &str, ext: &str) -> BTreeMap<String, String> {
-    let mut comments = BTreeMap::new();
-    let mut current_comment = String::new();
-    let comment_prefix = comment_char(ext);
-
-    let mut in_block_comment = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-
-        // Блочные комментарии /* ... */
-        if in_block_comment {
-            if let Some(end) = trimmed.find("*/") {
-                let before = &trimmed[..end];
-                if !before.is_empty() {
-                    if !current_comment.is_empty() {
-                        current_comment.push('\n');
-                    }
-                    current_comment.push_str(before.trim());
-                }
-                in_block_comment = false;
-                continue;
-            } else {
-                if !trimmed.is_empty() {
-                    if !current_comment.is_empty() {
-                        current_comment.push('\n');
-                    }
-                    current_comment.push_str(trimmed);
-                }
-                continue;
-            }
-        }
-
-        // Поиск начала блочного комментария
-        if let Some(block_start) = trimmed.find("/*") {
-            let before = &trimmed[..block_start];
-            let after = &trimmed[block_start + 2..];
-            if let Some(block_end) = after.find("*/") {
-                // Блочный комментарий полностью в одной строке
-                let comment_text = after[..block_end].trim();
-                if !comment_text.is_empty() {
-                    if !current_comment.is_empty() {
-                        current_comment.push('\n');
-                    }
-                    current_comment.push_str(comment_text);
-                }
-                continue;
-            } else {
-                // Блочный комментарий продолжается на следующих строках
-                if !before.is_empty() {
-                    if !current_comment.is_empty() {
-                        current_comment.push('\n');
-                    }
-                    current_comment.push_str(before.trim());
-                }
-                in_block_comment = true;
-                continue;
-            }
-        }
-
-        // Однострочные комментарии (# или //)
-        if let Some(prefix) = comment_prefix {
-            if trimmed.starts_with(prefix) && !trimmed.starts_with("#[") {
-                let comment_text = trimmed[prefix.len()..].trim();
-                if !comment_text.is_empty() {
-                    if !current_comment.is_empty() {
-                        current_comment.push('\n');
-                    }
-                    current_comment.push_str(comment_text);
-                }
-                continue;
-            }
-        }
-
-        if !trimmed.is_empty() {
-            // Пропускаем структурные символы
-            if matches!(trimmed.chars().next(), Some('{' | '}' | '[' | ']' | ',')) {
-                current_comment.clear();
-                continue;
-            }
-
-            let key = match ext {
-                "yml" | "yaml" => trimmed.split(':').next().map(|s| s.trim().to_string()),
-                "toml" | "ftl" | "csv" => trimmed.split('=').next().map(|s| s.trim().to_string()),
-                "json" => {
-                    // JSON: "ключ": значение или "ключ" : значение
-                    trimmed
-                        .split(':')
-                        .next()
-                        .map(|s| s.trim().trim_matches('"').trim().to_string())
-                }
-                _ => None,
-            };
-
-            if let Some(key) = key {
-                if !key.is_empty() && !current_comment.is_empty() {
-                    comments.insert(key, current_comment.clone());
-                }
-                current_comment.clear();
-            } else {
-                current_comment.clear();
-            }
-        }
-    }
-
-    comments
-}
-
-/// Читает файл локализации в дерево YAML.
+/// Extracts comments from localization file text.
+/// Comments are lines starting with `#` that immediately precede a key.
+/// Comment symbol for the file format.
+/// Supports `#` (YAML/TOML/FTL), `//` (JSON) and block `/* */` (JSON/FTL).
+/// Reads localization file into YAML tree.
 fn parse_value(path: &Path, text: &str) -> Result<Mapping, StoreError> {
     let value: Value = match path.extension().and_then(|e| e.to_str()) {
         Some("json") => serde_json::from_str::<serde_json::Value>(text)
@@ -654,7 +520,7 @@ fn parse_value(path: &Path, text: &str) -> Result<Mapping, StoreError> {
     }
 }
 
-/// Записывает дерево в нужном формате.
+/// Writes tree in the required format.
 fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreError> {
     let text = match format {
         Format::JsonV1 | Format::JsonV2 => {
@@ -673,7 +539,7 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
             })?
         }
         Format::FtlV1 => {
-            // value — Mapping {ключ: перевод} для одного языка.
+            // value — Mapping {key: translation} for one language.
             match value {
                 Value::Mapping(map) => {
                     let mut flat = Vec::new();
@@ -687,7 +553,7 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
             }
         }
         Format::CsvV1 => {
-            // value — Mapping {язык: {ключ: перевод}} для всех языков.
+            // value — Mapping {language: {key: translation}} for all languages.
             write_csv(value)
         }
         _ => serde_yaml::to_string(value).map_err(|e| StoreError::Parse {
@@ -701,8 +567,8 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
     })
 }
 
-/// Записывает Mapping {язык: {ключ: перевод}} в CSV:
-/// первая строка — ключ и языки, далее по строке на ключ.
+/// Writes Mapping {language: {key: translation}} to CSV:
+/// first row — key and languages, then a row per key.
 fn write_csv(root: &Value) -> String {
     let Value::Mapping(langs) = root else {
         return String::new();
@@ -753,8 +619,7 @@ fn write_csv(root: &Value) -> String {
     lines.join("\n")
 }
 
-/// Экранирует значение для CSV: оборачивает в кавычки, если есть запятая,
-/// кавычка или новая строка.
+/// Escapes value for CSV: wraps in quotes if it contains comma, quote, or newline.
 fn escape_csv(value: String) -> String {
     if value.contains(['"', ',', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
@@ -763,7 +628,7 @@ fn escape_csv(value: String) -> String {
     }
 }
 
-/// Читает Fluent (.ftl) текст: строки `ключ = значение`.
+/// Reads Fluent (.ftl) text: lines `key = value`.
 fn parse_ftl(text: &str) -> Result<Value, StoreError> {
     let mut mapping = Mapping::new();
     for line in text.lines() {
@@ -780,7 +645,7 @@ fn parse_ftl(text: &str) -> Result<Value, StoreError> {
     Ok(Value::Mapping(mapping))
 }
 
-/// Читает CSV: первая строка — заголовок `ключ,язык1,язык2,…`.
+/// Reads CSV: first row — header `key,lang1,lang2,…`.
 fn parse_csv(text: &str) -> Result<Value, StoreError> {
     let mut lines = text.lines();
     let header = lines.next().unwrap_or("");
@@ -815,7 +680,7 @@ fn parse_csv(text: &str) -> Result<Value, StoreError> {
     Ok(Value::Mapping(root))
 }
 
-/// Дерево YAML -> JSON.
+/// YAML tree -> JSON.
 fn yaml_to_json(value: &Value) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
@@ -847,7 +712,7 @@ fn yaml_to_json(value: &Value) -> serde_json::Value {
     }
 }
 
-/// JSON -> дерево YAML.
+/// JSON -> YAML tree.
 fn json_to_yaml(value: &serde_json::Value) -> Value {
     match value {
         serde_json::Value::Null => Value::Null,
@@ -901,7 +766,7 @@ fn json_to_toml(value: &serde_json::Value) -> toml::Value {
     }
 }
 
-/// TOML -> дерево YAML.
+/// TOML -> YAML tree.
 fn toml_to_yaml(value: &toml::Value) -> Value {
     match value {
         toml::Value::String(s) => Value::String(s.clone()),
@@ -927,7 +792,7 @@ fn is_locale_file(path: &Path) -> bool {
     )
 }
 
-/// Код языка из имени файла: `en.yml` → `en`.
+/// Language code from file name: `en.yml` → `en`.
 fn file_lang(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -939,14 +804,8 @@ fn mapping_has_version(mapping: &Mapping) -> bool {
     mapping.keys().any(|k| k.as_str() == Some("_version"))
 }
 
-/// Вливает один язык (файл `en.yml`) во хранилище, сплющивая вложенность
-/// через точку — как делает rust-i18n.
-fn merge_per_locale(
-    store: &mut Store,
-    lang: &str,
-    root: &Mapping,
-    comments: &BTreeMap<String, String>,
-) {
+/// Merges one language (file `en.yml`) into storage, flattening nesting by dot — like rust-i18n does.
+fn merge_per_locale(store: &mut Store, lang: &str, root: &Mapping) {
     if !store.langs.iter().any(|l| l == lang) {
         store.langs.push(lang.to_string());
     }
@@ -969,13 +828,10 @@ fn merge_per_locale(
                 .or_default()
                 .insert(lang.to_string(), text);
         }
-        if let Some(comment) = comments.get(&key) {
-            store.set_comment(&key, lang, comment);
-        }
     }
 }
 
-/// Вливает комбинированный файл (`_version: 2`): ключи верхнего уровня — языки.
+/// Merges combined file (`_version: 2`): top-level keys are languages.
 fn merge_combined(store: &mut Store, root: &Mapping) {
     for (lang_key, lang_value) in root {
         let Some(lang) = lang_key.as_str() else {
@@ -987,11 +843,11 @@ fn merge_combined(store: &mut Store, root: &Mapping) {
         let Value::Mapping(entries) = lang_value else {
             continue;
         };
-        merge_per_locale(store, lang, entries, &BTreeMap::new());
+        merge_per_locale(store, lang, entries);
     }
 }
 
-/// Листья со строковыми значениями: путь через точку и текст.
+/// Leaves with string values: dot-path and text.
 fn collect_strings(mapping: &Mapping, prefix: &str, out: &mut Vec<(String, String)>) {
     for (k, v) in mapping {
         let Some(k) = k.as_str() else { continue };
@@ -1008,7 +864,7 @@ fn collect_strings(mapping: &Mapping, prefix: &str, out: &mut Vec<(String, Strin
     }
 }
 
-/// Сливает два дерева: значения второго дерева перекрывают значения первого.
+/// Merges two trees: values of the second tree overwrite values of the first.
 fn merge_tree(dst: &mut Mapping, src: &Mapping) {
     for (k, v) in src {
         let both_maps =
@@ -1023,7 +879,7 @@ fn merge_tree(dst: &mut Mapping, src: &Mapping) {
     }
 }
 
-/// Записывает значение по пути `a.b.c`, создавая недостающие вложенные карты.
+/// Writes value at path `a.b.c`, creating missing nested maps.
 fn set_path(tree: &mut Mapping, path: &str, value: &str) {
     let parts: Vec<&str> = path.split('.').collect();
     set_parts(tree, &parts, value);
@@ -1043,7 +899,7 @@ fn set_parts(node: &mut Mapping, parts: &[&str], value: &str) {
     }
 }
 
-/// Убирает лист по пути `a.b.c`; пустые карты выше удаляются тоже.
+/// Removes leaf at path `a.b.c`; empty maps above are removed too.
 fn remove_path(tree: &mut Mapping, path: &str) {
     let parts: Vec<&str> = path.split('.').collect();
     remove_parts(tree, &parts);
@@ -1067,7 +923,7 @@ fn remove_parts(node: &mut Mapping, parts: &[&str]) {
     }
 }
 
-/// Перевод по умолчанию для ключа: последний сегмент пути.
+/// Default translation for key: last path segment.
 fn default_translation(key: &str) -> &str {
     key.rsplit('.')
         .next()
@@ -1075,7 +931,7 @@ fn default_translation(key: &str) -> &str {
         .unwrap_or(key)
 }
 
-/// Порядок ключей и языков в новом каталоге: по алфавиту, затем по длине.
+/// Key and language order in new catalog: alphabetically, then by length.
 fn sort_keys(a: &str, b: &str) -> std::cmp::Ordering {
     a.cmp(b)
         .then_with(|| a.chars().count().cmp(&b.chars().count()))
@@ -1127,11 +983,11 @@ mod tests {
 
         let loaded = Store::load(dir.clone(), &langs).unwrap();
         assert_eq!(loaded.langs, langs);
-        // Новый каталог сразу упорядочен: ключи идут по алфавиту.
+        // New catalog is immediately ordered: keys go alphabetically.
         assert_eq!(loaded.keys, vec!["Goodbye", "Hello world"]);
         assert_eq!(loaded.translation("Hello world", "en"), None);
         assert_eq!(loaded.translation("Hello world", "ru"), Some("Привет мир"));
-        // У ключа Goodbye нет перевода на русский.
+        // Goodbye key has no Russian translation.
         assert_eq!(loaded.translation("Goodbye", "ru"), None);
     }
 

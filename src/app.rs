@@ -1,4 +1,4 @@
-﻿use std::collections::HashSet;
+﻿use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,46 +12,53 @@ use rust_i18n::{set_locale, t};
 use crate::bindings::{self, Action};
 use crate::i18n;
 use crate::store::{Format, Store, StoreError};
-use crate::tree::{KeyTree, SortOptions};
+use crate::tree::{KeyTree, SortCriterion, SortOptions, SortType};
 use crate::ui;
 
-/// Панели редактора.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Editor panels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Panel {
-    /// Список языков.
+    /// List of languages.
     Languages,
-    /// Дерево ключей.
+    /// Key tree.
     Keys,
-    /// Переводы выбранного ключа.
+    /// Translations of the selected key.
     Translations,
 }
 
-/// Порядок панелей — переключается клавишей Tab.
+/// Panel order — switched with Tab.
 ///
-/// Порядок на экране всегда «языки → ключи → переводы», различается только
-/// логика: в первом режиме акцент на языке, во втором — сразу видны все
-/// переводы выбранного ключа.
+/// The screen order is always «languages → keys → translations», only the
+/// logic differs: in the first mode the focus is on the language, in the
+/// second all translations of the selected key are immediately visible.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PanelOrder {
-    /// Акцент на языке: справа переводы ключей на выбранном языке.
+    /// Focus on language: key translations on the selected language are shown on the right.
     LanguagesFirst,
-    /// Сразу всё видно: справа переводы выбранного ключа на всех языках.
+    /// Everything visible at once: translations of the selected key on all languages are shown on the right.
     KeysFirst,
 }
 
-/// Что искать — только в выбранной панели.
+/// What to search — only in the selected panel.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
     Focused,
 }
 
-/// Состояние поиска.
+/// Search state.
 #[derive(Clone)]
 pub struct Search {
-    pub query: String,
+    /// Search scope — kept for future use.
+    #[allow(dead_code)]
     pub scope: SearchScope,
-    /// Панель, в которой поиск начался.
+    /// Current active search panel (cursor and input are here).
     pub panel: Panel,
+    /// Search queries for each panel.
+    pub queries: HashMap<Panel, String>,
+    /// Cursor in the search line for each panel.
+    pub cursors: HashMap<Panel, usize>,
+    /// Search is fixed: characters are not typed, only navigation.
+    pub fixed: bool,
 }
 
 #[derive(Clone)]
@@ -63,12 +70,14 @@ pub enum InputKind {
     EditTranslation { key: String, lang: String },
 }
 
-/// Что делает системное окно выбора файла.
+/// What the system file dialog does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NativeAction {
-    /// Открыть каталог или файл локализации.
-    Open,
-    /// Сохранить в выбранный файл.
+    /// Open a localization file.
+    OpenFile,
+    /// Open a localization folder.
+    OpenFolder,
+    /// Save to the selected file.
     Save(Format),
 }
 
@@ -76,9 +85,10 @@ pub enum NativeAction {
 pub enum ConfirmKind {
     DeleteKey(String),
     DeleteLang(String),
-    /// Выход с несохранёнными изменениями.
+    DeleteGroup(String),
+    /// Quit with unsaved changes.
     Quit,
-    /// Новый пустой редактор: сохранить / не сохранять / отмена.
+    /// New empty editor: save / don't save / cancel.
     NewEditor,
 }
 
@@ -86,121 +96,109 @@ pub enum Mode {
     Normal,
     Input(InputKind),
     Confirm(ConfirmKind),
-    /// Поиск: ввод запроса.
+    /// Search: entering a query.
     Search,
-    /// Выбор формата файла перед сохранением.
+    /// Choosing file format before saving.
     Format {
         format: Format,
         query: String,
     },
-    /// Выбор языка интерфейса из списка.
+    /// Choosing interface language from a list.
     SelectLang {
         selected: usize,
         query: String,
     },
+    /// Choosing open source: file or folder.
+    OpenChoice,
+    /// Sort settings panel.
+    SortPanel {
+        tab: usize,
+        selected: usize,
+    },
 }
 
-/// Строка списка языков.
+/// Language list row.
 pub struct LangRow {
     pub code: String,
     pub translated: usize,
     pub total: usize,
-    /// Есть ли перевод выбранного ключа на этом языке.
-    #[allow(dead_code)]
-    pub has_key: bool,
 }
 
-/// Строка таблицы переводов.
+/// Translations table row.
 pub struct TrRow {
-    /// Что показано слева: имя ключа или язык.
+    /// What is shown on the left: key name or language.
     pub left: String,
-    /// Полный путь ключа для поиска комментария.
+    /// Full key path for comment lookup.
     pub path: String,
-    /// Текст перевода.
+    /// Translation text.
     pub right: String,
-    /// Перевода нет.
+    /// No translation.
     pub missing: bool,
-    /// Строка — группа ключей, перевода у неё нет.
+    /// Row is a key group, no translation of its own.
     pub is_group: bool,
-    /// Плейсхолдеры перевода отличаются от исходного ключа.
+    /// Translation placeholders differ from the source key.
     pub placeholders_differ: bool,
+    /// Group translation state (Complete for non-groups).
+    pub state: TranslationState,
 }
 
 pub struct App {
     pub store: Store,
     pub tree: KeyTree,
     pub focus: Panel,
-    /// Порядок панелей на экране.
+    /// Panel order on screen.
     pub order: PanelOrder,
-    /// Выбранный язык в списке языков.
+    /// Selected language in the language list.
     pub lang_idx: usize,
-    /// Выбранная строка дерева ключей.
+    /// Selected row of the key tree.
     pub key_row: usize,
-    /// Выбранная строка таблицы переводов.
+
+    /// Selected row of the translations table.
     pub tr_idx: usize,
     pub input: Vec<char>,
     pub cursor: usize,
-    /// Начало выделения текста (если Some — есть активное выделение).
+    /// Start of text selection (Some means active selection).
     pub selection_start: Option<usize>,
     pub mode: Mode,
-    /// Есть ли несохранённые изменения (файл ещё не выбран).
+    /// Whether there are unsaved changes (file not yet chosen).
     pub dirty: bool,
     pub message: Option<String>,
     pub quit: bool,
-    /// Текущий язык интерфейса и список доступных языков интерфейса.
+    /// Current interface language and list of available interface languages.
     pub ui_lang: String,
     pub ui_locales: Vec<String>,
-    /// Свёрнутые группы ключей.
+    /// Collapsed key groups.
     pub collapsed: HashSet<String>,
-    /// Сортировка ключей и языков — только для показа.
+    /// State of collapsed groups before search started (restored on search exit).
+    search_saved_collapsed: Option<HashSet<String>>,
+    /// Key and language sorting — for display only.
     pub key_sort: SortOptions,
     pub lang_sort: SortOptions,
-    /// Активный поиск.
+    /// Active search.
     pub search: Option<Search>,
-    /// Курсор в строке поиска.
-    pub search_cursor: usize,
-    /// Просьба показать системное окно выбора файла.
+    /// Request to show the system file dialog.
     pub native: Option<NativeAction>,
-    /// Выбранный формат в окне выбора формата.
+    /// Selected format in the format picker dialog.
     pub format_idx: usize,
-    /// После сохранения сбросить редактор в пустое состояние.
+    /// After saving, reset editor to empty state.
     pub pending_reset: bool,
-    /// Показывать комментарии к ключам.
-    pub show_comments: bool,
+    /// Return to Search mode after leaving Input/Confirm mode.
+    pub return_to_search: bool,
 }
 
-/// Насколько переведены ключи пути на выбранный язык.
+/// How many keys of a path are translated for the selected language.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TranslationState {
-    /// Все ключи переведены.
+    /// All keys translated.
     Complete,
-    /// Часть ключей переведена.
+    /// Some keys translated.
     Partial,
-    /// Ни один ключ не переведён.
+    /// No key translated.
     Missing,
 }
 
 impl App {
-    /// Состояние перевода ключа или группы на выбранном языке.
-    #[allow(dead_code)]
-    pub fn state_of(
-        &self,
-        path: &str,
-        counts: &std::collections::HashMap<String, (usize, usize)>,
-    ) -> TranslationState {
-        let (translated, total) = counts.get(path).copied().unwrap_or((0, 0));
-        if total == 0 {
-            TranslationState::Complete
-        } else if translated == 0 {
-            TranslationState::Missing
-        } else if translated == total {
-            TranslationState::Complete
-        } else {
-            TranslationState::Partial
-        }
-    }
-
-    /// Состояние перевода языка: сколько ключей на нём переведено.
+    /// Translation state of a language: how many keys are translated on it.
     pub fn lang_state(&self, lang: &str) -> TranslationState {
         let total = self.store.keys.len();
         let translated = self.store.translated_count(lang);
@@ -215,8 +213,8 @@ impl App {
         }
     }
 
-    /// Состояние ключа по всем языкам: жёлтый, если перевода нет у 1+ языков,
-    /// красный, если перевода нет у всех языков, иначе обычный цвет.
+    /// Key state across all languages: yellow if translation missing for 1+
+    /// languages, red if missing for all languages, default color otherwise.
     pub fn key_state_all_langs(&self, path: &str) -> TranslationState {
         let total = self.store.langs.len();
         if total == 0 {
@@ -237,8 +235,8 @@ impl App {
         }
     }
 
-    /// Состояние группы по всем языкам: жёлтый, если хотя бы один ключ жёлтый,
-    /// красный, если все ключи красные, иначе обычный цвет.
+    /// Group state across all languages: yellow if at least one key is yellow,
+    /// red if all keys are red, default color otherwise.
     pub fn group_state_all_langs(&self, path: &str) -> TranslationState {
         let keys = self.keys_under(path);
         let leaf_keys: Vec<&String> = keys
@@ -281,8 +279,7 @@ impl App {
         }
     }
 
-    /// Состояние ключа для целевого языка: красный, если перевода нет,
-    /// иначе обычный цвет.
+    /// Key state for a target language: red if no translation, default color otherwise.
     pub fn key_state_single_lang(&self, path: &str, lang: &str) -> TranslationState {
         if self.store.translation(path, lang).is_some() {
             TranslationState::Complete
@@ -291,10 +288,10 @@ impl App {
         }
     }
 
-    /// Состояние группы для целевого языка:
-    /// красный, если перевода нет у всех ключей группы;
-    /// жёлтый, если переведён 1 или больше ключей;
-    /// обычный цвет, если все ключи переведены.
+    /// Group state for a target language:
+    /// red if no keys have a translation;
+    /// yellow if 1 or more keys are missing a translation;
+    /// default color if all keys are translated.
     pub fn group_state_single_lang(&self, path: &str, lang: &str) -> TranslationState {
         let keys = self.keys_under(path);
         let leaf_keys: Vec<&String> = keys
@@ -314,17 +311,18 @@ impl App {
         }
 
         let mut has_translation = false;
-        let mut all_missing = true;
+        let mut any_missing = false;
         for key in leaf_keys {
             if self.store.translation(key, lang).is_some() {
                 has_translation = true;
-                all_missing = false;
+            } else {
+                any_missing = true;
             }
         }
 
-        if all_missing {
+        if !has_translation {
             TranslationState::Missing
-        } else if has_translation {
+        } else if any_missing {
             TranslationState::Partial
         } else {
             TranslationState::Complete
@@ -332,7 +330,7 @@ impl App {
     }
 }
 
-/// Человекочитаемое сообщение об ошибке хранилища на языке интерфейса.
+/// Human-readable storage error message in the interface language.
 fn error_message(err: &StoreError) -> String {
     match err {
         StoreError::Read { path, source } => t!(
@@ -410,7 +408,9 @@ impl App {
             order: PanelOrder::LanguagesFirst,
             lang_idx: 0,
             key_row: 0,
+
             tr_idx: 0,
+
             input: Vec::new(),
             cursor: 0,
             selection_start: None,
@@ -421,28 +421,28 @@ impl App {
             ui_lang,
             ui_locales,
             collapsed: HashSet::new(),
+            search_saved_collapsed: None,
             key_sort: SortOptions::all(),
             lang_sort: SortOptions::all(),
             search: None,
-            search_cursor: 0,
             native: None,
             format_idx: 0,
             pending_reset: false,
-            show_comments: true,
+            return_to_search: false,
         }
     }
 
-    /// Выбранный язык каталога.
+    /// Selected catalog language.
     pub fn selected_lang(&self) -> Option<&String> {
         self.store.langs.get(self.lang_idx)
     }
 
-    /// Выбранный узел дерева ключей.
+    /// Selected key tree node.
     pub fn selected_key(&self) -> Option<&crate::tree::Row> {
         self.tree.row(self.key_row)
     }
 
-    /// Средняя панель: в ней выбирается то, что показано справа.
+    /// Middle panel: selects what is shown on the right.
     fn middle_panel(&self) -> Panel {
         match self.order {
             PanelOrder::LanguagesFirst => Panel::Keys,
@@ -450,7 +450,7 @@ impl App {
         }
     }
 
-    /// Выделенная строка панели переводов.
+    /// Selected row of the translations panel.
     pub fn tr_selected(&self) -> usize {
         match self.order {
             PanelOrder::LanguagesFirst => self.key_row,
@@ -458,37 +458,26 @@ impl App {
         }
     }
 
-    /// Строки списка языков — в порядке сортировки и с учётом поиска.
+    /// Language list rows — in sort order and accounting for search.
     pub fn lang_rows(&self) -> Vec<LangRow> {
         let mut langs: Vec<&String> = self.store.langs.iter().collect();
         langs.sort_by(|a, b| self.lang_sort.compare(a, b));
-        let key = self.selected_key().map(|row| row.path.clone());
         langs
             .into_iter()
             .map(|lang| LangRow {
                 code: lang.clone(),
                 translated: self.store.translated_count(lang),
                 total: self.store.keys.len(),
-                has_key: key
-                    .as_ref()
-                    .map(|key| {
-                        // У группы перевода нет — это не пропуск.
-                        self.tree
-                            .row(self.key_row)
-                            .map(|row| !row.leaf || self.store.translation(key, lang).is_some())
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(true),
             })
             .filter(|row| self.matches_search(Panel::Languages, &[row.code.as_str()]))
             .collect()
     }
 
-    /// Строки панели переводов.
+    /// Translations panel rows.
     ///
-    /// В порядке «языки → ключи» справа показаны переводы ключей дерева на
-    /// выбранном языке, в порядке «ключи → языки» — переводы выбранного ключа
-    /// на всех языках. В обоих случаях строки совпадают со средней панелью.
+    /// In «languages → keys» order, the right side shows translations of tree keys on the
+    /// selected language; in «keys → languages» order — translations of the selected key
+    /// on all languages. In both cases, rows match the middle panel.
     pub fn tr_rows(&self) -> Vec<TrRow> {
         match self.order {
             PanelOrder::LanguagesFirst => self.tr_rows_by_key(),
@@ -496,7 +485,7 @@ impl App {
         }
     }
 
-    /// Переводы ключей дерева на выбранном языке.
+    /// Translations of tree keys on the selected language.
     fn tr_rows_by_key(&self) -> Vec<TrRow> {
         let lang = self.selected_lang().cloned().unwrap_or_default();
         let source = self.source_lang();
@@ -505,8 +494,17 @@ impl App {
             .iter()
             .map(|row| {
                 if !row.leaf {
-                    // Группа: показываем, сколько её ключей переведено.
+                    // Group: show how many of its keys are translated.
                     let (translated, total) = self.group_counts(&row.path, &lang);
+                    let state = if total == 0 {
+                        TranslationState::Complete
+                    } else if translated == 0 {
+                        TranslationState::Missing
+                    } else if translated == total {
+                        TranslationState::Complete
+                    } else {
+                        TranslationState::Partial
+                    };
                     return TrRow {
                         left: row.name.clone(),
                         path: row.path.clone(),
@@ -514,6 +512,7 @@ impl App {
                         missing: false,
                         is_group: true,
                         placeholders_differ: false,
+                        state,
                     };
                 }
                 let text = self.store.translation(&row.path, &lang);
@@ -534,15 +533,21 @@ impl App {
                     missing: text.is_none(),
                     is_group: false,
                     placeholders_differ,
+                    state: TranslationState::Complete,
                 }
             })
             .filter(|row| {
+                // Groups are not filtered — the tree is already filtered, and without groups
+                // it is unclear which branch the key belongs to.
+                if row.is_group {
+                    return true;
+                }
                 self.matches_search(Panel::Translations, &[&row.path, &row.left, &row.right])
             })
             .collect()
     }
 
-    /// Переводы выбранного ключа на всех языках.
+    /// Translations of the selected key on all languages.
     fn tr_rows_by_lang(&self) -> Vec<TrRow> {
         let key = self.selected_key().map(|row| row.path.clone());
         let source = self.source_lang();
@@ -551,9 +556,18 @@ impl App {
             .iter()
             .map(|row| {
                 if is_group {
-                    // Группа: сколько её ключей переведено на этот язык.
+                    // Group: how many of its keys are translated on this language.
                     let path = key.clone().unwrap_or_default();
                     let (translated, total) = self.group_counts(&path, &row.code);
+                    let state = if total == 0 {
+                        TranslationState::Complete
+                    } else if translated == 0 {
+                        TranslationState::Missing
+                    } else if translated == total {
+                        TranslationState::Complete
+                    } else {
+                        TranslationState::Partial
+                    };
                     return TrRow {
                         left: row.code.clone(),
                         path: path.clone(),
@@ -561,6 +575,7 @@ impl App {
                         missing: false,
                         is_group: true,
                         placeholders_differ: false,
+                        state,
                     };
                 }
                 let text = key
@@ -580,29 +595,46 @@ impl App {
                     missing: text.is_none(),
                     is_group: false,
                     placeholders_differ,
+                    state: TranslationState::Complete,
                 }
             })
             .filter(|row| {
+                // Groups are not filtered — without them it is unclear which branch the key belongs to.
+                if row.is_group {
+                    return true;
+                }
                 self.matches_search(Panel::Translations, &[&row.path, &row.left, &row.right])
             })
             .collect()
     }
 
-    /// Сколько ключей группы переведено на язык.
+    /// How many group keys are translated on a language.
     ///
-    /// Считаются все ключи каталога, а не только видимые: у свёрнутой группы
-    /// потомки скрыты, но количество переведённых всё равно нужно знать.
+    /// Counts all catalog keys, not just visible ones: a collapsed group's descendants
+    /// are hidden, but the number of translated keys is still needed.
     fn group_counts(&self, path: &str, lang: &str) -> (usize, usize) {
         let keys = self.keys_under(path);
-        let total = keys.len();
-        let translated = keys
+        // Only group leaves: the group path itself is not counted as a key.
+        let leaf_keys: Vec<&String> = keys
+            .iter()
+            .filter(|k| {
+                let prefix = format!("{k}.");
+                !self
+                    .store
+                    .keys
+                    .iter()
+                    .any(|other| other != *k && other.starts_with(&prefix))
+            })
+            .collect();
+        let total = leaf_keys.len();
+        let translated = leaf_keys
             .iter()
             .filter(|key| self.store.translation(key, lang).is_some())
             .count();
         (translated, total)
     }
 
-    /// Все ключи каталога по пути и ниже.
+    /// All catalog keys at and below the path.
     fn keys_under(&self, path: &str) -> Vec<String> {
         let prefix = format!("{path}.");
         self.store
@@ -613,33 +645,7 @@ impl App {
             .collect()
     }
 
-    /// Сколько ключей переведено на выбранный язык — по каждому пути.
-    ///
-    /// Считается один раз за кадр: сначала считаются ключи, потом их
-    /// предки, чтобы у группы тоже был свой счётчик.
-    #[allow(dead_code)]
-    pub fn counts_by_path(&self) -> std::collections::HashMap<String, (usize, usize)> {
-        let mut counts: std::collections::HashMap<String, (usize, usize)> =
-            std::collections::HashMap::new();
-        let lang = self.selected_lang();
-        for key in &self.store.keys {
-            let translated = lang
-                .map(|lang| self.store.translation(key, lang).is_some())
-                .unwrap_or(false);
-            let parts: Vec<&str> = key.split('.').collect();
-            for len in 1..=parts.len() {
-                let path = parts[..len].join(".");
-                let entry = counts.entry(path).or_insert((0, 0));
-                entry.1 += 1;
-                if translated {
-                    entry.0 += 1;
-                }
-            }
-        }
-        counts
-    }
-
-    /// Язык-источник: на него смотрят остальные переводы.
+    /// Source language: other translations look at it.
     fn source_lang(&self) -> Option<&String> {
         self.store
             .langs
@@ -648,28 +654,37 @@ impl App {
             .or_else(|| self.store.langs.first())
     }
 
-    /// Подходит ли строка под запрос поиска.
+    /// Whether a line matches the combined search across all panels.
     ///
-    /// В режиме «везде» фильтр работает для всех панелей, иначе — только
-    /// для выбранной.
+    /// All non-empty queries must match (AND logic).
+    /// For the languages panel, only the language query is checked;
+    /// for the keys and translations panels — key and translation queries.
     fn matches_search(&self, panel: Panel, parts: &[&str]) -> bool {
         let Some(search) = &self.search else {
             return true;
         };
-        if search.query.is_empty() {
-            return true;
+        let relevant: Vec<&Panel> = match panel {
+            Panel::Languages => vec![&Panel::Languages],
+            Panel::Keys | Panel::Translations => {
+                vec![&Panel::Keys, &Panel::Translations]
+            }
+        };
+        for p in relevant {
+            let Some(query) = search.queries.get(p) else {
+                continue;
+            };
+            if query.is_empty() {
+                continue;
+            }
+            let q = query.to_lowercase();
+            if !parts.iter().any(|part| part.to_lowercase().contains(&q)) {
+                return false;
+            }
         }
-        if search.scope == SearchScope::Focused && search.panel != panel {
-            return true;
-        }
-        let query = search.query.to_lowercase();
-        parts
-            .iter()
-            .any(|part| part.to_lowercase().contains(&query))
+        true
     }
 
-    /// Панель ключей показывает только совпадения, но группы-родители
-    /// Ключ и язык, которые правит выбранная строка переводов.
+    /// Key and language edited by the selected translation row.
     pub fn edit_target(&self) -> Option<(String, String)> {
         let row = self.selected_key()?;
         if !row.leaf {
@@ -679,8 +694,8 @@ impl App {
         Some((row.path.clone(), lang))
     }
 
-    /// Панель ключей показывает только совпадения, но группы-родители
-    /// остаются: дерево само достраивает недостающие уровни.
+    /// The keys panel shows only matches, but parent groups remain: the tree
+    /// itself adds missing levels.
     pub fn rebuild_tree(&mut self) {
         let keys = self.filtered_keys();
         self.tree = KeyTree::build(&keys, &self.key_sort, &self.collapsed);
@@ -688,41 +703,52 @@ impl App {
         self.tr_idx = 0;
     }
 
-    /// Ключи, попадающие под поиск.
+    /// Keys matching the combined search.
+    ///
+    /// The key query filters by key name, the translation query — by translation content.
+    /// Both are applied together (AND logic).
     fn filtered_keys(&self) -> Vec<String> {
         let Some(search) = &self.search else {
             return self.store.keys.clone();
         };
-        if search.query.is_empty() {
-            return self.store.keys.clone();
+        let mut keys: Vec<String> = self.store.keys.clone();
+        // Filter by key.
+        if let Some(query) = search.queries.get(&Panel::Keys) {
+            let q = query.to_lowercase();
+            if !q.is_empty() {
+                keys.retain(|key| key.to_lowercase().contains(&q));
+            }
         }
-        if search.scope == SearchScope::Focused && search.panel != Panel::Keys {
-            return self.store.keys.clone();
+        // Filter by translation.
+        if let Some(query) = search.queries.get(&Panel::Translations) {
+            let q = query.to_lowercase();
+            if !q.is_empty() {
+                keys.retain(|key| {
+                    self.store.langs.iter().any(|lang| {
+                        self.store
+                            .translation(key, lang)
+                            .map(|t| t.to_lowercase().contains(&q))
+                            .unwrap_or(false)
+                    })
+                });
+            }
         }
-        let query = search.query.to_lowercase();
-        self.store
-            .keys
-            .iter()
-            .filter(|key| key.to_lowercase().contains(&query))
-            .cloned()
-            .collect()
+        keys
     }
 
-    /// Каталог, созданный с нуля, записывается упорядоченным — так же, как он
-    /// выглядит в редакторе. У уже существующего каталога порядок файла
-    /// не меняется: сортировка действует только на показ.
+    /// A catalog created from scratch is written in order — as it looks in the editor.
+    /// For an existing catalog, the file order is not changed: sorting only affects display.
     fn resort_new_catalog(&mut self) {
         if !self.store.is_new {
             return;
         }
-        let key_sort = self.key_sort;
-        let lang_sort = self.lang_sort;
+        let key_sort = &self.key_sort;
+        let lang_sort = &self.lang_sort;
         self.store.keys.sort_by(|a, b| key_sort.compare(a, b));
         self.store.langs.sort_by(|a, b| lang_sort.compare(a, b));
     }
 
-    /// Сохраняет изменения: если файл выбран — сразу, иначе ждят кнопки
-    /// сохранения.
+    /// Saves changes: immediately if a file is chosen, otherwise waits for the save button.
     fn autosave(&mut self) {
         if self.store.path().is_none() {
             self.dirty = true;
@@ -741,7 +767,7 @@ impl App {
     }
 }
 
-/// Плейсхолдеры rust-i18n: `%{name}`.
+/// rust-i18n placeholders: `%{name}`.
 fn placeholders(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -759,7 +785,7 @@ fn placeholders(text: &str) -> Vec<String> {
     out
 }
 
-/// Плейсхолдеры rust-i18n: `%{name}`.
+/// rust-i18n placeholders: `%{name}`.
 pub fn run(
     mut terminal: DefaultTerminal,
     path: Option<PathBuf>,
@@ -770,25 +796,23 @@ pub fn run(
     let mut app = App::new(path, &default_langs, ui_locales, ui_lang);
     while !app.quit {
         terminal.draw(|frame| ui::draw(frame, &app))?;
-        // Системное окно выбора файла: терминал на время отключается.
+        // System file dialog: terminal is temporarily disabled.
         if let Some(action) = app.native.take() {
             terminal = native_dialog(terminal, action, &mut app)?;
             continue;
         }
         if event::poll(Duration::from_millis(250))?
             && let event = event::read()?
+            && let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
         {
-            if let Event::Key(key) = event {
-                if key.kind == KeyEventKind::Press {
-                    app.handle_key(key);
-                }
-            }
+            app.handle_key(key);
         }
     }
     Ok(())
 }
 
-/// Системное окно выбора файла: терминал на время отключается.
+/// System file dialog: terminal is temporarily disabled.
 fn native_dialog(
     _terminal: DefaultTerminal,
     action: NativeAction,
@@ -797,7 +821,8 @@ fn native_dialog(
     ratatui::restore();
     let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     let path = match action {
-        NativeAction::Open => open_dialog(),
+        NativeAction::OpenFile => open_file_dialog(),
+        NativeAction::OpenFolder => open_folder_dialog(),
         NativeAction::Save(format) => rfd::FileDialog::new()
             .set_title(t!("dialog.save_as"))
             .set_file_name(default_file_name(format))
@@ -806,32 +831,30 @@ fn native_dialog(
     let terminal = ratatui::init();
     if let Some(path) = path {
         match action {
-            NativeAction::Open => app.open_path(path),
+            NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
             NativeAction::Save(format) => app.save_to(path, format),
         }
     }
     Ok(terminal)
 }
 
-/// Окно открытия: принимает файлы поддерживаемых форматов и папки с ними.
-///
-/// Системный диалог Windows умеет выбирать либо файлы, либо папки, поэтому
-/// сначала предлагаются файлы локализации, а если выбор отменён — папка.
-fn open_dialog() -> Option<PathBuf> {
-    let file = rfd::FileDialog::new()
+/// Open file dialog for localization files.
+fn open_file_dialog() -> Option<PathBuf> {
+    rfd::FileDialog::new()
         .set_title(t!("dialog.open"))
         .add_filter(t!("dialog.filter_locale"), &["yml", "yaml", "toml", "json"])
         .add_filter(t!("dialog.filter_all"), &["*"])
-        .pick_file();
-    if file.is_some() {
-        return file;
-    }
+        .pick_file()
+}
+
+/// Open folder dialog for localization folder.
+fn open_folder_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(t!("dialog.open_folder"))
         .pick_folder()
 }
 
-/// Имя файла по умолчанию для формата.
+/// Default file name for the format.
 fn default_file_name(format: Format) -> &'static str {
     match format {
         Format::YmlV1 | Format::YmlV2 => "locales.yml",
@@ -851,14 +874,8 @@ impl App {
             Mode::Search => self.handle_search(key),
             Mode::Format { .. } => self.handle_format(key),
             Mode::SelectLang { .. } => self.handle_select_lang(key),
-        }
-    }
-
-    /// Прокрутка колёсом мыши.
-    #[allow(dead_code)]
-    fn scroll(&mut self, delta: i32) {
-        if matches!(self.mode, Mode::Normal) {
-            self.move_selection(delta);
+            Mode::OpenChoice => self.handle_open_choice(key),
+            Mode::SortPanel { .. } => self.handle_sort_panel(key),
         }
     }
 
@@ -868,7 +885,7 @@ impl App {
             return;
         }
         if bindings::matches(Action::Open, &key) {
-            self.native = Some(NativeAction::Open);
+            self.mode = Mode::OpenChoice;
             return;
         }
         if bindings::matches(Action::Search, &key) {
@@ -892,10 +909,6 @@ impl App {
             self.start_new_editor();
             return;
         }
-        if bindings::matches(Action::ToggleComments, &key) {
-            self.show_comments = !self.show_comments;
-            return;
-        }
         if bindings::matches(Action::Duplicate, &key) {
             self.duplicate_builtin();
             return;
@@ -908,20 +921,8 @@ impl App {
             self.toggle_order();
             return;
         }
-        if bindings::matches(Action::SortAlpha, &key) {
-            self.toggle_sort(Action::SortAlpha);
-            return;
-        }
-        if bindings::matches(Action::SortLength, &key) {
-            self.toggle_sort(Action::SortLength);
-            return;
-        }
-        if bindings::matches(Action::SortReverse, &key) {
-            self.toggle_sort(Action::SortReverse);
-            return;
-        }
-        if bindings::matches(Action::SortMissing, &key) {
-            self.toggle_sort(Action::SortMissing);
+        if bindings::matches(Action::SortPanel, &key) {
+            self.start_sort_panel();
             return;
         }
         if bindings::matches(Action::FocusNext, &key) {
@@ -957,14 +958,14 @@ impl App {
         }
     }
 
-    /// Панели на экране.
+    /// Panels on screen.
     ///
-    /// В первом режиме — языки, ключи и переводы; во втором — ключи и
-    /// переводы: языки видны в самой таблице переводов.
+    /// In the first mode — languages, keys, translations; in the second — keys and
+    /// Lists panels in the current order.
     fn panels(&self) -> &[Panel] {
         match self.order {
             PanelOrder::LanguagesFirst => &[Panel::Languages, Panel::Keys, Panel::Translations],
-            PanelOrder::KeysFirst => &[Panel::Keys, Panel::Translations],
+            PanelOrder::KeysFirst => &[Panel::Keys, Panel::Languages, Panel::Translations],
         }
     }
 
@@ -975,26 +976,26 @@ impl App {
         panels[next]
     }
 
-    /// Меняет порядок панелей: языки-ключи или ключи-языки.
+    /// Changes panel order: languages-keys or keys-languages.
     fn toggle_order(&mut self) {
         self.order = match self.order {
             PanelOrder::LanguagesFirst => PanelOrder::KeysFirst,
             PanelOrder::KeysFirst => PanelOrder::LanguagesFirst,
         };
-        // Если панели языков в новом режиме нет — фокус на ключах.
+        // If the languages panel is not in the new mode — focus on keys.
         if self.focus == Panel::Languages && !self.panels().contains(&Panel::Languages) {
             self.focus = Panel::Keys;
         }
     }
 
-    /// Переключает язык интерфейса на указанный.
+    /// Switches the interface language to the specified one.
     fn switch_ui_lang(&mut self, lang: &str) {
         self.ui_lang = lang.to_string();
         set_locale(lang);
         self.message = Some(t!("msg.lang_switched", lang = i18n::lang_label(lang)).to_string());
     }
 
-    /// Открывает меню выбора языка интерфейса.
+    /// Opens the interface language selection menu.
     fn start_select_lang(&mut self) {
         if self.ui_locales.is_empty() {
             return;
@@ -1005,7 +1006,7 @@ impl App {
         };
     }
 
-    /// Обработка нажатий в меню выбора языка.
+    /// Handles key presses in the language selection menu.
     fn handle_select_lang(&mut self, key: KeyEvent) {
         let (mut selected, mut query) = match self.mode {
             Mode::SelectLang {
@@ -1060,7 +1061,25 @@ impl App {
         self.mode = Mode::SelectLang { selected, query };
     }
 
-    /// `n` — новый пустой редактор.
+    /// Handle open source choice: file or folder.
+    fn handle_open_choice(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                self.mode = Mode::Normal;
+                self.native = Some(NativeAction::OpenFile);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                self.mode = Mode::Normal;
+                self.native = Some(NativeAction::OpenFolder);
+            }
+            _ => {}
+        }
+    }
+
+    /// `n` — new empty editor.
     fn start_new_editor(&mut self) {
         if self.dirty {
             self.mode = Mode::Confirm(ConfirmKind::NewEditor);
@@ -1069,7 +1088,7 @@ impl App {
         }
     }
 
-    /// Сбрасывает редактор в пустое состояние.
+    /// Resets the editor to empty state.
     fn reset_to_empty(&mut self) {
         self.store = Store::untitled(&[]);
         self.rebuild_tree();
@@ -1082,41 +1101,32 @@ impl App {
         self.mode = Mode::Normal;
     }
 
-    /// Копирует встроенный каталог локализации в редактор: вместе с ключами
-    /// приходят языки и их переводы.
+    /// Opens the locales directory and makes a copy so the original is not edited.
+    /// Works only in debug builds (cargo run, not release).
     fn duplicate_builtin(&mut self) {
-        let catalog = i18n::builtin_catalog();
-        let mut added = 0;
-        // Сначала языки — чтобы переводы попали в готовые языки.
-        let mut langs: Vec<&String> = Vec::new();
-        for (lang, _, _) in &catalog {
-            if !langs.contains(&lang) {
-                langs.push(lang);
-            }
-        }
-        for lang in langs {
-            if !self.store.langs.contains(lang) {
-                self.store.add_lang(lang);
-            }
-        }
-        for (lang, key, value) in catalog {
-            if !self.store.keys.contains(&key) {
-                self.store.add_key(&key);
-                added += 1;
-            }
-            self.store.set_translation(&key, &lang, &value);
-        }
-        if added == 0 {
-            self.message = Some(t!("msg.key_exists", key = "").to_string());
+        if !cfg!(debug_assertions) {
+            self.message = Some("Ctrl+D is only available in debug builds".to_string());
             return;
         }
-        self.resort_new_catalog();
-        self.rebuild_tree();
-        self.autosave();
-        self.message = Some(t!("msg.duplicated").to_string());
+        let locales_dir = PathBuf::from("locales");
+        if !locales_dir.exists() {
+            self.message = Some("locales directory not found".to_string());
+            return;
+        }
+        let copy_dir = std::env::temp_dir().join(".trtui_locales_editor");
+        let _ = std::fs::remove_dir_all(&copy_dir);
+        let _ = std::fs::create_dir_all(&copy_dir);
+        if let Ok(entries) = std::fs::read_dir(&locales_dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let file_name = entry.file_name();
+                let dest = copy_dir.join(file_name);
+                let _ = std::fs::copy(entry.path(), dest);
+            }
+        }
+        self.open_path(copy_dir);
     }
 
-    /// Сворачивает или разворачивает все группы ключей.
+    /// Collapses or expands all key groups.
     fn toggle_all_groups(&mut self) {
         let groups = crate::tree::groups(&self.store.keys);
         if groups.iter().all(|path| self.collapsed.contains(path)) {
@@ -1131,8 +1141,8 @@ impl App {
         self.rebuild_tree();
     }
 
-    /// Сворачивает или разворачивает одну группу: выбранную группу,
-    /// или группу, которой принадлежит выбранный ключ.
+    /// Collapses or expands one group: the selected group,
+    /// or the group to which the selected key belongs.
     fn toggle_single_group(&mut self) {
         let Some(row) = self.selected_key() else {
             return;
@@ -1157,81 +1167,166 @@ impl App {
         }
         self.rebuild_tree();
 
-        // Если свернули группу, а курсор был внутри неё — перемещаем выбор на саму группу.
-        if will_collapse {
-            if let Some(group_idx) = self.tree.rows.iter().position(|r| r.path == path) {
-                self.key_row = group_idx;
-            }
+        // If the group was collapsed and the cursor was inside it — move selection to the group itself.
+        if will_collapse && let Some(group_idx) = self.tree.rows.iter().position(|r| r.path == path)
+        {
+            self.key_row = group_idx;
         }
     }
-
-    /// Включает или выключает один из режимов сортировки.
-    fn toggle_sort(&mut self, action: Action) {
-        let missing_first = {
-            let sort = match self.focus {
-                Panel::Languages => &mut self.lang_sort,
-                _ => &mut self.key_sort,
-            };
-            match action {
-                Action::SortAlpha => sort.alpha = !sort.alpha,
-                Action::SortLength => sort.length = !sort.length,
-                Action::SortReverse => sort.reverse = !sort.reverse,
-                Action::SortMissing => sort.missing_first = !sort.missing_first,
-                _ => {}
-            }
-            sort.missing_first
-        };
-        if self.focus == Panel::Languages {
-            self.lang_idx = self.lang_idx.min(self.store.langs.len().saturating_sub(1));
-        } else {
-            self.rebuild_tree();
-            if missing_first {
-                self.sort_missing_first();
-            }
-        }
-        let labels = self.sort_labels();
-        self.message = Some(t!("msg.sorted", sort = labels.join(", ")).to_string());
-    }
-
-    /// Текущие режимы сортировки выбранной панели.
+    /// Current sort modes of the selected panel.
     pub fn sort_labels(&self) -> Vec<String> {
         let sort = match self.focus {
-            Panel::Languages => self.lang_sort,
-            _ => self.key_sort,
+            Panel::Languages => &self.lang_sort,
+            _ => &self.key_sort,
         };
         let mut labels = Vec::new();
-        if sort.alpha {
-            labels.push(t!("sort.alpha").to_string());
-        }
-        if sort.length {
-            labels.push(t!("sort.length").to_string());
-        }
-        if sort.reverse {
-            labels.push(t!("sort.reverse").to_string());
+        if sort.enabled {
+            for criterion in &sort.criteria {
+                let type_label = match criterion.sort_type {
+                    crate::tree::SortType::ByName => t!("sort.type.by_name"),
+                    crate::tree::SortType::ByLength => t!("sort.type.by_length"),
+                };
+                let inv = if criterion.inverse {
+                    t!("sort.inverse").to_string()
+                } else {
+                    String::new()
+                };
+                let label = if inv.is_empty() {
+                    type_label.to_string()
+                } else {
+                    format!("{} ({})", type_label, inv)
+                };
+                labels.push(label);
+            }
         }
         if sort.missing_first {
-            labels.push(t!("sort.missing").to_string());
+            labels.push(t!("sort.missing_first").to_string());
         }
         labels
     }
-    /// Перестраивает строки дерева так, чтобы сначала шли ключи без перевода
-    /// на выбранном языке.
-    fn sort_missing_first(&mut self) {
-        let lang = match self.selected_lang() {
-            Some(lang) => lang.to_string(),
-            None => return,
+
+    /// Opens the sort settings panel.
+    fn start_sort_panel(&mut self) {
+        self.mode = Mode::SortPanel {
+            tab: 0,
+            selected: 0,
         };
-        let mut rows = std::mem::take(&mut self.tree.rows);
-        rows.sort_by(|a, b| {
-            let a_missing = self.store.translation(&a.path, &lang).is_none();
-            let b_missing = self.store.translation(&b.path, &lang).is_none();
-            b_missing.cmp(&a_missing) // missing first
-        });
-        self.tree.rows = rows;
+    }
+
+    /// Handles key presses in the sort panel.
+    fn handle_sort_panel(&mut self, key: KeyEvent) {
+        let (tab, selected) = match self.mode {
+            Mode::SortPanel { tab, selected } => (tab, selected),
+            _ => return,
+        };
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('1') => {
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Up => {
+                let new_selected = selected.saturating_sub(1);
+                self.mode = Mode::SortPanel {
+                    tab,
+                    selected: new_selected,
+                };
+            }
+            KeyCode::Down => {
+                let max = match tab {
+                    0 => 3,
+                    _ => 1,
+                };
+                let new_selected = (selected + 1).min(max);
+                self.mode = Mode::SortPanel {
+                    tab,
+                    selected: new_selected,
+                };
+            }
+            KeyCode::Tab => {
+                let new_tab = if tab == 0 { 1 } else { 0 };
+                self.mode = Mode::SortPanel {
+                    tab: new_tab,
+                    selected: 0,
+                };
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let active_sort = match self.focus {
+                    Panel::Languages => &mut self.lang_sort,
+                    _ => &mut self.key_sort,
+                };
+                match tab {
+                    0 => match selected {
+                        0 => active_sort.enabled = !active_sort.enabled,
+                        1 => {
+                            let has_alpha = active_sort
+                                .criteria
+                                .iter()
+                                .any(|c| c.sort_type == SortType::ByName);
+                            if has_alpha {
+                                active_sort
+                                    .criteria
+                                    .retain(|c| c.sort_type != SortType::ByName);
+                            } else {
+                                active_sort.criteria.push(SortCriterion {
+                                    sort_type: SortType::ByName,
+                                    inverse: false,
+                                });
+                            }
+                        }
+                        2 => {
+                            let has_length = active_sort
+                                .criteria
+                                .iter()
+                                .any(|c| c.sort_type == SortType::ByLength);
+                            if has_length {
+                                active_sort
+                                    .criteria
+                                    .retain(|c| c.sort_type != SortType::ByLength);
+                            } else {
+                                active_sort.criteria.push(SortCriterion {
+                                    sort_type: SortType::ByLength,
+                                    inverse: false,
+                                });
+                            }
+                        }
+                        3 => active_sort.missing_first = !active_sort.missing_first,
+                        _ => {}
+                    },
+                    1 => match selected {
+                        0 => {
+                            if let Some(c) = active_sort
+                                .criteria
+                                .iter_mut()
+                                .find(|c| c.sort_type == SortType::ByName)
+                            {
+                                c.inverse = !c.inverse;
+                            }
+                        }
+                        1 => {
+                            if let Some(c) = active_sort
+                                .criteria
+                                .iter_mut()
+                                .find(|c| c.sort_type == SortType::ByLength)
+                            {
+                                c.inverse = !c.inverse;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                if self.focus != Panel::Languages {
+                    self.rebuild_tree();
+                }
+                let labels = self.sort_labels();
+                self.message = Some(t!("msg.sorted", sort = labels.join(", ")).to_string());
+            }
+            _ => {}
+        }
     }
 
     fn move_selection(&mut self, delta: i32) {
-        // В панели переводов выделение совпадает со средней панелью.
+        // In the translations panel selection matches the middle panel.
         let panel = match self.focus {
             Panel::Translations => self.middle_panel(),
             other => other,
@@ -1259,7 +1354,7 @@ impl App {
         self.mode = Mode::Input(kind);
     }
 
-    /// `e` — добавить ключ или язык, в зависимости от выбранной панели.
+    /// `e` — add key or language depending on the selected panel.
     fn start_add(&mut self) {
         match self.focus {
             Panel::Languages => self.start_input(InputKind::NewLang, ""),
@@ -1284,7 +1379,7 @@ impl App {
         }
     }
 
-    /// `r` — удалить ключ или язык, в зависимости от выбранной панели.
+    /// `r` — delete key, language, or group depending on the selected panel.
     fn start_delete(&mut self) {
         match self.focus {
             Panel::Languages => {
@@ -1293,16 +1388,18 @@ impl App {
                 }
             }
             _ => {
-                if let Some(row) = self.selected_key()
-                    && row.leaf
-                {
-                    self.mode = Mode::Confirm(ConfirmKind::DeleteKey(row.path.clone()));
+                if let Some(row) = self.selected_key() {
+                    if row.leaf {
+                        self.mode = Mode::Confirm(ConfirmKind::DeleteKey(row.path.clone()));
+                    } else {
+                        self.mode = Mode::Confirm(ConfirmKind::DeleteGroup(row.path.clone()));
+                    }
                 }
             }
         }
     }
 
-    /// `R` — переименовать ключ или язык.
+    /// `R` — rename key or language.
     fn start_rename(&mut self) {
         match self.focus {
             Panel::Languages => {
@@ -1321,7 +1418,7 @@ impl App {
         }
     }
 
-    /// Окно выбора формата перед сохранением.
+    /// Format selection dialog before saving.
     fn start_format_picker(&mut self) {
         self.format_idx = Format::ALL
             .iter()
@@ -1333,7 +1430,7 @@ impl App {
         };
     }
 
-    /// Обработка окна выбора формата.
+    /// Handles the format selection dialog.
     fn handle_format(&mut self, key: KeyEvent) {
         let (mut format, mut query) = match self.mode {
             Mode::Format { format, ref query } => (format, query.clone()),
@@ -1347,7 +1444,7 @@ impl App {
             }
             KeyCode::Enter => {
                 self.mode = Mode::Normal;
-                // Формат выбран — дальше системное окно: куда сохранить.
+                // Format chosen — system dialog next: where to save.
                 self.native = Some(NativeAction::Save(format));
                 return;
             }
@@ -1385,7 +1482,7 @@ impl App {
             _ => {}
         }
 
-        // Пересчитать отфильтрованный список и ограничить индекс.
+        // Recalculate the filtered list and clamp the index.
         let filtered: Vec<Format> = Format::ALL
             .iter()
             .filter(|f| {
@@ -1397,7 +1494,7 @@ impl App {
             .collect();
         self.format_idx = self.format_idx.min(filtered.len().saturating_sub(1));
 
-        // Синхронизировать выбранный формат с текущим индексом в отфильтрованном списке.
+        // Sync the selected format with the current index in the filtered list.
         if !filtered.is_empty() {
             format = filtered[self.format_idx];
             self.set_format(format);
@@ -1416,7 +1513,7 @@ impl App {
         }
     }
 
-    /// Открывает каталог или файл локализации.
+    /// Opens the localization catalog or file.
     fn open_path(&mut self, path: PathBuf) {
         match Store::load(path.clone(), &[]) {
             Ok(store) => {
@@ -1431,7 +1528,7 @@ impl App {
         }
     }
 
-    /// Сохраняет переводы в выбранный путь и формат.
+    /// Saves translations to the selected path and format.
     fn save_to(&mut self, path: PathBuf, format: Format) {
         match self.store.save_as(path.clone(), format) {
             Ok(()) => {
@@ -1452,7 +1549,7 @@ impl App {
 
     fn start_edit(&mut self) {
         match self.focus {
-            // В дереве ключей группа сворачивается, а ключ — правится.
+            // In the key tree, a group collapses, a key is renamed.
             Panel::Keys => {
                 let Some(row) = self.selected_key() else {
                     return;
@@ -1467,19 +1564,28 @@ impl App {
                     self.rebuild_tree();
                     return;
                 }
-                let key = row.path.clone();
-                let Some(lang) = self.selected_lang().cloned() else {
-                    return;
-                };
-                self.start_translation_edit(key, lang);
+                self.start_rename();
             }
-            // В таблице правим выбранную строку.
+            // In the translations table, a group collapses, a key is edited.
             Panel::Translations => {
+                let rows = self.tr_rows();
+                if let Some(row) = rows.get(self.tr_selected())
+                    && row.is_group
+                {
+                    let path = row.path.clone();
+                    if self.collapsed.contains(&path) {
+                        self.collapsed.remove(&path);
+                    } else {
+                        self.collapsed.insert(path.clone());
+                    }
+                    self.rebuild_tree();
+                    return;
+                }
                 if let Some((key, lang)) = self.edit_target() {
                     self.start_translation_edit(key, lang);
                 }
             }
-            // В списке языков правим название языка.
+            // In the language list, we edit the language name.
             Panel::Languages => {
                 if let Some(lang) = self.selected_lang().cloned() {
                     self.start_input(InputKind::RenameLang(lang.clone()), &lang);
@@ -1503,74 +1609,269 @@ impl App {
         );
     }
 
-    /// Поиск: Ctrl+F — в выбранной панели, Ctrl+Shift+F — везде.
+    /// Search: Ctrl+F — in the selected panel, Ctrl+Shift+F — everywhere.
     fn start_search(&mut self, scope: SearchScope) {
+        // Remember collapsed groups and expand all — so the whole hierarchy is visible during search.
+        self.search_saved_collapsed = Some(self.collapsed.clone());
+        self.collapsed.clear();
+        let mut queries = HashMap::new();
+        let mut cursors = HashMap::new();
+        queries.insert(self.focus, String::new());
+        cursors.insert(self.focus, 0);
         self.search = Some(Search {
-            query: String::new(),
             scope,
             panel: self.focus,
+            queries,
+            cursors,
+            fixed: false,
         });
-        self.search_cursor = 0;
         self.mode = Mode::Search;
+        // Rebuild the tree with expanded groups.
+        self.rebuild_tree();
     }
 
     fn handle_search(&mut self, key: KeyEvent) {
+        // Get the panel list before borrowing self.search to avoid
+        // borrow conflict.
+        let panels = self.panels().to_vec();
         let Some(search) = &mut self.search else {
             self.mode = Mode::Normal;
             return;
         };
+        let panel = search.panel;
+
+        // Allow key actions even during search: when search is fixed, character
+        // keys are not used for input, so they can trigger actions. Non-character
+        // keys (F2, Ctrl+G, etc.) always work.
+        let is_char = matches!(key.code, KeyCode::Char(_));
+        if search.fixed || !is_char {
+            if bindings::matches(Action::Search, &key) {
+                // Unfix search to allow re-editing the existing query.
+                search.fixed = false;
+                return;
+            }
+            if bindings::matches(Action::Delete, &key) {
+                self.start_delete();
+                if !matches!(self.mode, Mode::Search) {
+                    self.return_to_search = true;
+                }
+                return;
+            }
+            if bindings::matches(Action::Rename, &key) {
+                self.start_rename();
+                if !matches!(self.mode, Mode::Search) {
+                    self.return_to_search = true;
+                }
+                return;
+            }
+            if bindings::matches(Action::Add, &key) {
+                self.start_add();
+                if !matches!(self.mode, Mode::Search) {
+                    self.return_to_search = true;
+                }
+                return;
+            }
+            if bindings::matches(Action::ToggleGroup, &key) {
+                self.toggle_single_group();
+                return;
+            }
+            if bindings::matches(Action::ToggleAllGroups, &key) {
+                self.toggle_all_groups();
+                return;
+            }
+            if bindings::matches(Action::Save, &key) {
+                self.start_format_picker();
+                if !matches!(self.mode, Mode::Search) {
+                    self.return_to_search = true;
+                }
+                return;
+            }
+            if bindings::matches(Action::Open, &key) {
+                self.mode = Mode::OpenChoice;
+                self.return_to_search = true;
+                return;
+            }
+            if bindings::matches(Action::SwitchLanguage, &key) {
+                self.start_select_lang();
+                self.return_to_search = true;
+                return;
+            }
+            if bindings::matches(Action::NewEditor, &key) {
+                self.start_new_editor();
+                self.return_to_search = true;
+                return;
+            }
+            if bindings::matches(Action::Quit, &key) {
+                if self.dirty {
+                    self.mode = Mode::Confirm(ConfirmKind::Quit);
+                    self.message = None;
+                } else {
+                    self.quit = true;
+                }
+                self.return_to_search = true;
+                return;
+            }
+            if bindings::matches(Action::ToggleOrder, &key) {
+                self.toggle_order();
+                return;
+            }
+            if bindings::matches(Action::Duplicate, &key) {
+                self.duplicate_builtin();
+                self.return_to_search = true;
+                return;
+            }
+            if bindings::matches(Action::SortPanel, &key) {
+                self.start_sort_panel();
+                self.return_to_search = true;
+                return;
+            }
+        }
+
         match key.code {
             KeyCode::Esc => {
-                // Esc — снять фильтр.
+                // Esc не убирает зафиксированный поиск.
+                // Чтобы убрать поиск: нажмите 'f' (снять фиксацию), потом Esc.
+                if search.fixed {
+                    return;
+                }
+                // Esc — remove filter and restore collapsed groups to their original state.
+                if let Some(saved) = self.search_saved_collapsed.take() {
+                    self.collapsed = saved;
+                }
+                self.rebuild_tree();
                 self.search = None;
                 self.mode = Mode::Normal;
             }
             KeyCode::Enter => {
-                // Enter — применить фильтр, выйти из режима поиска,
-                // чтобы можно было навигацией выбирать строки в панели.
-                self.mode = Mode::Normal;
+                if search.fixed {
+                    // Search fixed — open the selected element for editing,
+                    // then return to search mode.
+                    self.start_edit();
+                    if !matches!(self.mode, Mode::Search) {
+                        self.return_to_search = true;
+                    }
+                } else {
+                    // Fix the search: the query is frozen, navigation only.
+                    search.fixed = true;
+                }
+            }
+            KeyCode::Up => {
+                self.move_selection(-1);
+            }
+            KeyCode::Down => {
+                self.move_selection(1);
+            }
+            KeyCode::PageUp => {
+                self.move_selection(-(self.tree.rows.len() as i32));
+            }
+            KeyCode::PageDown => {
+                self.move_selection(self.tree.rows.len() as i32);
+            }
+            // Switch between search panels and focus.
+            KeyCode::Tab => {
+                let idx = panels.iter().position(|p| *p == search.panel).unwrap_or(0);
+                let next = (idx + 1).rem_euclid(panels.len());
+                self.focus = panels[next];
+                search.panel = panels[next];
+                search.queries.entry(search.panel).or_default();
+                search.cursors.entry(search.panel).or_insert(0);
+            }
+            KeyCode::BackTab => {
+                let idx = panels.iter().position(|p| *p == search.panel).unwrap_or(0);
+                let prev = (idx + panels.len() - 1).rem_euclid(panels.len());
+                self.focus = panels[prev];
+                search.panel = panels[prev];
+                search.queries.entry(search.panel).or_default();
+                search.cursors.entry(search.panel).or_insert(0);
             }
             KeyCode::Backspace => {
-                if self.search_cursor > 0 {
-                    self.search_cursor -= 1;
-                    let mut chars: Vec<char> = search.query.chars().collect();
-                    chars.remove(self.search_cursor);
-                    search.query = chars.into_iter().collect();
+                let cursor = search.cursors.get_mut(&panel).unwrap();
+                if *cursor > 0 {
+                    *cursor -= 1;
+                    let query = search.queries.get_mut(&panel).unwrap();
+                    let mut chars: Vec<char> = query.chars().collect();
+                    chars.remove(*cursor);
+                    *query = chars.into_iter().collect();
                 }
             }
             KeyCode::Delete => {
-                let mut chars: Vec<char> = search.query.chars().collect();
-                if self.search_cursor < chars.len() {
-                    chars.remove(self.search_cursor);
-                    search.query = chars.into_iter().collect();
+                let query = search.queries.get_mut(&panel).unwrap();
+                let cursor = search.cursors.get(&panel).unwrap();
+                let mut chars: Vec<char> = query.chars().collect();
+                if *cursor < chars.len() {
+                    chars.remove(*cursor);
+                    *query = chars.into_iter().collect();
                 }
             }
-            KeyCode::Left => self.search_cursor = self.search_cursor.saturating_sub(1),
-            KeyCode::Right => {
-                let len = search.query.chars().count();
-                self.search_cursor = (self.search_cursor + 1).min(len);
+            KeyCode::Left => {
+                if search.fixed {
+                    // With fixed search, left/right arrows switch panels.
+                    let idx = panels.iter().position(|p| *p == search.panel).unwrap_or(0);
+                    let prev = (idx + panels.len() - 1).rem_euclid(panels.len());
+                    self.focus = panels[prev];
+                    search.panel = panels[prev];
+                    search.queries.entry(search.panel).or_default();
+                    search.cursors.entry(search.panel).or_insert(0);
+                } else {
+                    let cursor = search.cursors.get_mut(&panel).unwrap();
+                    *cursor = cursor.saturating_sub(1);
+                }
             }
-            KeyCode::Home => self.search_cursor = 0,
-            KeyCode::End => self.search_cursor = search.query.chars().count(),
-            KeyCode::Char(ch) => {
-                let mut chars: Vec<char> = search.query.chars().collect();
-                chars.insert(self.search_cursor, ch);
-                search.query = chars.into_iter().collect();
-                self.search_cursor += 1;
+            KeyCode::Right => {
+                if search.fixed {
+                    let idx = panels.iter().position(|p| *p == search.panel).unwrap_or(0);
+                    let next = (idx + 1).rem_euclid(panels.len());
+                    self.focus = panels[next];
+                    search.panel = panels[next];
+                    search.queries.entry(search.panel).or_default();
+                    search.cursors.entry(search.panel).or_insert(0);
+                } else {
+                    let query = search.queries.get(&panel).unwrap();
+                    let len = query.chars().count();
+                    let cursor = search.cursors.get_mut(&panel).unwrap();
+                    *cursor = (*cursor + 1).min(len);
+                }
+            }
+            KeyCode::Char('<') | KeyCode::Char('>') => {
+                // Switch search panel between keys and translations.
+                search.panel = match search.panel {
+                    Panel::Keys => Panel::Translations,
+                    Panel::Translations => Panel::Keys,
+                    _ => search.panel,
+                };
+                search.queries.entry(search.panel).or_default();
+                search.cursors.entry(search.panel).or_insert(0);
+            }
+            KeyCode::Home => {
+                let cursor = search.cursors.get_mut(&panel).unwrap();
+                *cursor = 0;
+            }
+            KeyCode::End => {
+                let query = search.queries.get(&panel).unwrap();
+                let cursor = search.cursors.get_mut(&panel).unwrap();
+                *cursor = query.chars().count();
+            }
+            KeyCode::Char(ch) if !search.fixed => {
+                let query = search.queries.get_mut(&panel).unwrap();
+                let cursor = search.cursors.get_mut(&panel).unwrap();
+                let mut chars: Vec<char> = query.chars().collect();
+                chars.insert(*cursor, ch);
+                *query = chars.into_iter().collect();
+                *cursor += 1;
             }
             _ => {}
         }
-        // Фильтр применяется сразу, список перерисовывается на ходу.
+        // Filter is applied immediately, the list is redrawn on the fly.
         self.rebuild_tree();
         self.clamp_selections();
     }
 
-    /// Обработка ввода в текстовом поле с выделением и навигацией по словам.
+    /// Handles text input with selection and word navigation.
     fn handle_input(&mut self, key: KeyEvent) {
         let has_shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Ctrl+A — выделить весь текст.
+        // Ctrl+A — select all text.
         if has_ctrl && key.code == KeyCode::Char('a') {
             self.selection_start = Some(0);
             self.cursor = self.input.len();
@@ -1579,8 +1880,13 @@ impl App {
 
         match key.code {
             KeyCode::Esc => {
-                self.mode = Mode::Normal;
                 self.selection_start = None;
+                if self.return_to_search {
+                    self.return_to_search = false;
+                    self.mode = Mode::Search;
+                } else {
+                    self.mode = Mode::Normal;
+                }
             }
             KeyCode::Enter => self.confirm_input(),
             KeyCode::Left => {
@@ -1661,9 +1967,9 @@ impl App {
         }
     }
 
-    /// Предыдущее начало слова от курсора.
+    /// Previous word start from cursor.
     fn prev_word_boundary(&self) -> usize {
-        let chars: Vec<char> = self.input.iter().cloned().collect();
+        let chars: Vec<char> = self.input.to_vec();
         let mut pos = self.cursor;
         while pos > 0 && chars[pos - 1].is_whitespace() {
             pos -= 1;
@@ -1674,9 +1980,9 @@ impl App {
         pos
     }
 
-    /// Следующий конец слова от курсора.
+    /// Next word end from cursor.
     fn next_word_boundary(&self) -> usize {
-        let chars: Vec<char> = self.input.iter().cloned().collect();
+        let chars: Vec<char> = self.input.to_vec();
         let mut pos = self.cursor;
         while pos < chars.len() && chars[pos].is_whitespace() {
             pos += 1;
@@ -1688,10 +1994,15 @@ impl App {
     }
 
     fn confirm_input(&mut self) {
+        let should_return_to_search = self.return_to_search;
+        self.return_to_search = false;
         let kind = match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Input(kind) => kind,
             _ => return,
         };
+        if should_return_to_search {
+            self.mode = Mode::Search;
+        }
         let text: String = self.input.iter().collect();
         let text = text.trim().to_string();
         match kind {
@@ -1807,9 +2118,16 @@ impl App {
     }
 
     fn handle_confirm(&mut self, key: KeyEvent) {
+        let should_return_to_search = self.return_to_search;
+        self.return_to_search = false;
         let kind = match self.mode {
             Mode::Confirm(ref kind) => kind.clone(),
-            _ => return,
+            _ => {
+                if should_return_to_search {
+                    self.mode = Mode::Search;
+                }
+                return;
+            }
         };
         let yes = bindings::matches(Action::Yes, &key) || bindings::matches(Action::Apply, &key);
         let no = bindings::matches(Action::No, &key);
@@ -1817,8 +2135,12 @@ impl App {
 
         if let ConfirmKind::Quit = kind {
             if yes {
-                // Сохранить и выйти: без файла открываем диалог сохранения.
-                self.mode = Mode::Normal;
+                // Save and quit: without a file, open the save dialog.
+                self.mode = if should_return_to_search {
+                    Mode::Search
+                } else {
+                    Mode::Normal
+                };
                 if self.store.path().is_none() {
                     self.start_format_picker();
                     return;
@@ -1828,41 +2150,72 @@ impl App {
                     self.quit = true;
                 }
             } else if no {
-                self.mode = Mode::Normal;
+                self.mode = if should_return_to_search {
+                    Mode::Search
+                } else {
+                    Mode::Normal
+                };
                 self.quit = true;
             } else if cancel {
-                self.mode = Mode::Normal;
+                self.mode = if should_return_to_search {
+                    Mode::Search
+                } else {
+                    Mode::Normal
+                };
             }
             return;
         }
 
         if let ConfirmKind::NewEditor = kind {
             if yes {
-                // Сохранить текущие изменения и открыть новый пустой редактор.
+                // Save current changes and open a new empty editor.
                 if self.store.path().is_none() {
                     self.pending_reset = true;
+                    if should_return_to_search {
+                        self.mode = Mode::Search;
+                    }
                     self.start_format_picker();
                     return;
                 }
                 self.autosave();
                 self.reset_to_empty();
+                if should_return_to_search {
+                    self.mode = Mode::Search;
+                }
                 return;
             } else if no {
-                // Не сохранять изменения, открыть новый редактор.
+                // Do not save changes, open a new editor.
                 self.reset_to_empty();
+                if should_return_to_search {
+                    self.mode = Mode::Search;
+                }
                 return;
             } else if cancel {
-                // Отмена: вернуться к работе без изменений.
-                self.mode = Mode::Normal;
+                // Cancel: return to work without changes.
+                self.mode = if should_return_to_search {
+                    Mode::Search
+                } else {
+                    Mode::Normal
+                };
                 return;
             }
         }
 
         if !yes && !no && !cancel {
+            if should_return_to_search {
+                self.mode = Mode::Search;
+            }
             return;
         }
-        self.mode = Mode::Normal;
+        self.mode = if should_return_to_search {
+            Mode::Search
+        } else {
+            Mode::Normal
+        };
         if !yes {
+            if should_return_to_search {
+                self.mode = Mode::Search;
+            }
             return;
         }
         match kind {
@@ -1876,6 +2229,12 @@ impl App {
                 self.store.remove_lang(&lang);
                 self.autosave();
                 self.message = Some(t!("msg.lang_deleted", lang = lang).to_string());
+            }
+            ConfirmKind::DeleteGroup(path) => {
+                self.store.remove_group(&path);
+                self.rebuild_tree();
+                self.autosave();
+                self.message = Some(t!("msg.group_deleted", path = path).to_string());
             }
             ConfirmKind::Quit => unreachable!(),
             ConfirmKind::NewEditor => unreachable!(),
@@ -1930,12 +2289,12 @@ mod tests {
         }
     }
 
-    /// Редактор без файла и без языков — как при запуске без аргументов.
+    /// Editor without a file and without languages — like on startup without arguments.
     fn empty_app() -> App {
         App::new(None, &[], Vec::new(), "en".to_string())
     }
 
-    /// Редактор с файлом: языки ru и en.
+    /// Editor with a file: ru and en languages.
     fn app(dir: PathBuf) -> App {
         let langs = vec!["en".to_string(), "ru".to_string()];
         App::new(Some(dir), &langs.clone(), langs, "en".to_string())
@@ -1959,14 +2318,14 @@ mod tests {
     fn add_key_and_language_depend_on_selected_panel() {
         let mut app = empty_app();
 
-        // На панели языков `e` добавляет язык.
+        // On the languages panel `e` adds a language.
         app.focus = Panel::Languages;
         app.handle_key(key(KeyCode::Char('e')));
         type_text(&mut app, "en");
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.store.langs, vec!["en".to_string()]);
 
-        // На панели ключей `e` добавляет ключ.
+        // On the keys panel `e` adds a key.
         app.focus = Panel::Keys;
         app.handle_key(key(KeyCode::Char('e')));
         type_text(&mut app, "Hello world");
@@ -1981,7 +2340,7 @@ mod tests {
         app.store.add_key("Hello world");
         app.rebuild_tree();
 
-        // На панели языков `r` удаляет язык.
+        // On the languages panel `r` deletes a language.
         app.focus = Panel::Languages;
         app.handle_key(key(KeyCode::Char('r')));
         assert!(matches!(
@@ -1991,7 +2350,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.store.langs.is_empty());
 
-        // На панели ключей `r` удаляет ключ.
+        // On the keys panel `r` deletes a key.
         app.focus = Panel::Keys;
         app.handle_key(key(KeyCode::Char('r')));
         assert!(matches!(app.mode, Mode::Confirm(ConfirmKind::DeleteKey(_))));
@@ -2057,8 +2416,15 @@ mod tests {
         app.rebuild_tree();
         app.lang_idx = 1;
         app.focus = Panel::Keys;
-        app.handle_key(key(KeyCode::Enter));
 
+        // Enter on a key in the keys panel now opens renaming.
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Input(InputKind::RenameKey(_))));
+        app.handle_key(key(KeyCode::Esc));
+
+        // Enter in the translations panel opens translation editing.
+        app.focus = Panel::Translations;
+        app.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             app.mode,
             Mode::Input(InputKind::EditTranslation { .. })
@@ -2092,13 +2458,13 @@ mod tests {
         app.store.add_key("Hello world");
         app.handle_key(key(KeyCode::Char('s')));
 
-        // Сначала выбирается формат из списка.
+        // First, the format is selected from the list.
         assert!(matches!(app.mode, Mode::Format { .. }));
         app.handle_key(key(KeyCode::Down));
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.format_idx, 2);
 
-        // После выбора формата запрашивается системное окно сохранения.
+        // After format selection, the system save dialog is requested.
         app.handle_key(key(KeyCode::Enter));
         assert!(matches!(app.mode, Mode::Normal));
         assert!(matches!(app.native, Some(NativeAction::Save(_))));
@@ -2108,7 +2474,7 @@ mod tests {
     fn open_requests_native_dialog() {
         let mut app = empty_app();
         app.handle_key(key(KeyCode::Char('o')));
-        assert!(matches!(app.native, Some(NativeAction::Open)));
+        assert!(matches!(app.mode, Mode::OpenChoice));
     }
 
     #[test]
@@ -2162,32 +2528,57 @@ mod tests {
         app.rebuild_tree();
         app.focus = Panel::Keys;
 
-        // Находим строку группы "settings.menu" и выделяем её.
+        // Find the "settings.menu" group row and select it.
         let group_idx = app
             .tree
             .rows
             .iter()
             .position(|row| row.path == "settings.menu")
-            .expect("группа settings.menu должна быть в дереве");
+            .expect("group settings.menu must be in the tree");
         app.key_row = group_idx;
 
-        // Нажимаем `g` — группа должна свернуться.
+        // Press `g` — the group should collapse.
         app.handle_key(key(KeyCode::Char('g')));
         assert!(app.collapsed.contains("settings.menu"));
 
-        // Снова нажимаем `g` — группа должна развернуться.
+        // Press `g` again — the group should expand.
         app.handle_key(key(KeyCode::Char('g')));
         assert!(!app.collapsed.contains("settings.menu"));
     }
 
     #[test]
-    fn tab_switches_panel_order() {
+    fn alt_tab_switches_panel_order() {
         let mut app = empty_app();
         assert_eq!(app.order, PanelOrder::LanguagesFirst);
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
         assert_eq!(app.order, PanelOrder::KeysFirst);
-        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        });
         assert_eq!(app.order, PanelOrder::LanguagesFirst);
+    }
+
+    #[test]
+    fn tab_switches_focus_between_panels() {
+        let mut app = empty_app();
+        app.store.add_lang("en");
+        app.store.add_key("hello");
+        app.rebuild_tree();
+        assert_eq!(app.focus, Panel::Languages);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Keys);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Translations);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Panel::Keys);
     }
 
     #[test]
@@ -2195,7 +2586,7 @@ mod tests {
         let mut app = empty_app();
         app.focus = Panel::Languages;
         app.handle_key(key(KeyCode::Tab));
-        // Во втором режиме панели языков нет — фокус на ключах.
+        // In the second mode there is no languages panel — focus on keys.
         assert_eq!(app.focus, Panel::Keys);
     }
 
@@ -2205,14 +2596,14 @@ mod tests {
         app.store.add_lang("en");
         app.store.add_key("settings.menu.title");
         app.store.add_key("settings.menu.appearance.theme");
-        // Перевод только у одного ключа группы.
+        // Only one key of the group has a translation.
         app.store
             .set_translation("settings.menu.title", "en", "Title");
         app.store
             .set_translation("settings.menu.appearance.theme", "en", "");
         app.rebuild_tree();
 
-        // Сворачиваем группу — потомки скрыты, но счётчик остаётся верным.
+        // Collapse the group — descendants hidden but counter remains correct.
         app.focus = Panel::Keys;
         app.handle_key(key(KeyCode::Enter));
         assert!(app.collapsed.contains("settings"));
@@ -2221,7 +2612,7 @@ mod tests {
         let group = rows
             .iter()
             .find(|row| row.is_group && row.left == "settings")
-            .expect("группа settings");
+            .expect("group settings");
         assert_eq!(group.right, "1/2");
     }
 
@@ -2232,7 +2623,7 @@ mod tests {
         app.store.add_lang("ru");
         app.store.add_key("a");
         app.store.add_key("b");
-        // На английском переведён один ключ из двух, на русском — ни одного.
+        // On English one of two keys is translated, on Russian — none.
         app.store.set_translation("a", "en", "A");
         app.store.set_translation("b", "en", "");
         app.store.set_translation("a", "ru", "");
@@ -2250,11 +2641,8 @@ mod tests {
         app.rebuild_tree();
         assert_eq!(app.tree.rows[0].name, "a");
 
-        app.focus = Panel::Keys;
-        app.handle_key(key(KeyCode::Char('1')));
-        assert!(!app.key_sort.alpha);
-        app.handle_key(key(KeyCode::Char('2')));
-        assert!(!app.key_sort.length);
+        app.key_sort.enabled = false;
+        app.rebuild_tree();
 
         let names: Vec<&str> = app.tree.rows.iter().map(|row| row.name.as_str()).collect();
         let keys: Vec<&str> = app.store.keys.iter().map(|key| key.as_str()).collect();
@@ -2326,9 +2714,9 @@ mod tests {
         let langs = vec!["en".to_string(), "ru".to_string()];
         let mut app = App::new(None, &[], langs.clone(), "en".to_string());
         app.ui_locales = langs;
-        app.handle_key(key(KeyCode::Char('l'))); // РѕС‚РєСЂС‹С‚СЊ РјРµРЅСЋ СЏР·С‹РєРѕРІ
-        app.handle_key(key(KeyCode::Down)); // РІС‹Р±СЂР°С‚СЊ "ru"
-        app.handle_key(key(KeyCode::Enter)); // РїРѕРґС‚РІРµСЂРґРёС‚СЊ РїРµСЂРµРєР»СЋС‡РµРЅРёРµ
+        app.handle_key(key(KeyCode::Char('l'))); // Select a language from the list
+        app.handle_key(key(KeyCode::Down)); // Select "ru"
+        app.handle_key(key(KeyCode::Enter)); // Press Enter to switch language
 
         assert_eq!(app.ui_lang, "ru");
         assert_eq!(&*rust_i18n::locale(), "ru");
@@ -2343,7 +2731,7 @@ mod tests {
         app.store.set_translation("greet", "en", "Hello %{name}");
         app.store.set_translation("greet", "ru", "Привет");
         app.rebuild_tree();
-        // Смотрим на русский перевод, исходный — английский.
+        // Look at the Russian translation, source — English.
         app.lang_idx = 1;
 
         let rows = app.tr_rows();

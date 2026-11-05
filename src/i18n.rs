@@ -1,15 +1,14 @@
-//! Локали интерфейса.
+//! Interface locales.
 //!
-//! Список языков берётся из скомпилированных файлов `locales/`, поэтому чтобы
-//! добавить язык интерфейса, достаточно положить рядом с остальными файл
-//! `de.yml` и пересобрать проект — код менять не нужно.
+//! Language list is taken from compiled `locales/` files, so to add an interface language
+//! just place a `de.yml` file next to the others and rebuild — no code changes needed.
 
 use rust_i18n::available_locales;
 
-/// Локаль, которая используется, если системная недоступна.
+/// Locale used if system one is unavailable.
 pub const FALLBACK_LOCALE: &str = "en";
 
-/// Все локали интерфейса: файлы `locales/*.yml`, попавшие в сборку.
+/// All interface locales: `locales/*.yml` files included in the build.
 pub fn available() -> Vec<String> {
     available_locales!()
         .into_iter()
@@ -17,17 +16,17 @@ pub fn available() -> Vec<String> {
         .collect()
 }
 
-/// Выбор локали интерфейса: системная → подходящая из доступных → запасная.
+/// Interface locale selection: system → suitable from available → fallback.
 pub fn detect(available: &[String], fallback: &str) -> String {
     let system = sys_locale::get_locale().unwrap_or_default();
     let system = system.replace('_', "-");
 
-    // Точное совпадение: `zh-Hant`.
+    // Exact match: `zh-Hant`.
     if available.iter().any(|l| l == &system) {
         return system;
     }
 
-    // Основной подъязык: `ru-RU` → `ru`.
+    // Main sublanguage: `ru-RU` → `ru`.
     if let Some(base) = system.split('-').next().filter(|s| !s.is_empty())
         && available.iter().any(|l| l == base)
     {
@@ -37,13 +36,14 @@ pub fn detect(available: &[String], fallback: &str) -> String {
     fallback.to_string()
 }
 
-/// Подпись языка интерфейса — сырой код локали.
+/// Interface language label — raw locale code.
 pub fn lang_label(locale: &str) -> String {
     locale.to_string()
 }
 
-/// Встроенный каталог локализации: язык, ключ и текст.
-/// Используется, чтобы скопировать его в редактор (Ctrl+D).
+/// Built-in localization catalog: language, key and text.
+/// Used to copy it into the editor (Ctrl+D).
+#[allow(dead_code)]
 pub fn builtin_catalog() -> Vec<(String, String, String)> {
     let backend = crate::_rust_i18n_backend();
     let mut out = Vec::new();
@@ -59,7 +59,7 @@ pub fn builtin_catalog() -> Vec<(String, String, String)> {
 }
 
 #[cfg(test)]
-/// Локаль в rust-i18n глобальная, поэтому тесты, меняющие её, берут lock.
+/// Locale in rust-i18n is global, so tests that change it take the lock.
 pub static LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]

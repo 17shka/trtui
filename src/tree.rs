@@ -1,85 +1,117 @@
-//! Дерево ключей.
+//! Key tree.
 //!
-//! Ключи хранятся плоско (`settings.menu.title`), но показываются иерархией —
-//! так же, как они выглядят во вложенном YAML. Группы (ветки) можно свернуть,
-//! порядок задаётся сортировкой.
+//! Keys are stored flat (`settings.menu.title`) but shown as a hierarchy —
+//! just like they look in nested YAML. Groups (branches) can be collapsed,
+//! order is set by sorting.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-/// Режим сортировки: по алфавиту и/или по длине имени, обратный порядок и
-/// сначала не переведённые.
+/// Sort criterion type.
+/// untranslated first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortType {
+    /// Sort by key name (A-Z).
+    ByName,
+    /// Sort by key name length.
+    ByLength,
+}
+
+/// Single sort criterion with optional reverse order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SortCriterion {
+    pub sort_type: SortType,
+    pub inverse: bool,
+}
+
+/// Sort mode: criteria list, reverse order, and/or untranslated first.
+#[derive(Clone, Debug)]
 pub struct SortOptions {
-    pub alpha: bool,
-    pub length: bool,
+    pub enabled: bool,
+    pub criteria: Vec<SortCriterion>,
     pub reverse: bool,
     pub missing_first: bool,
 }
 
 impl SortOptions {
-    /// Все режимы включены — так каталог выглядит сразу упорядоченным.
+    /// All modes enabled — so the catalog looks ordered right away.
     pub fn all() -> Self {
         Self {
-            alpha: true,
-            length: true,
+            enabled: true,
+            criteria: vec![
+                SortCriterion {
+                    sort_type: SortType::ByName,
+                    inverse: false,
+                },
+                SortCriterion {
+                    sort_type: SortType::ByLength,
+                    inverse: false,
+                },
+            ],
             reverse: false,
             missing_first: false,
         }
     }
 
-    /// Сравнение имён по включённым режимам.
+    /// Compare names by the enabled criteria.
     pub fn compare(&self, a: &str, b: &str) -> Ordering {
-        let ord = match (self.alpha, self.length) {
-            (true, true) => a
-                .cmp(b)
-                .then_with(|| a.chars().count().cmp(&b.chars().count())),
-            (true, false) => a.cmp(b),
-            (false, true) => a
-                .chars()
-                .count()
-                .cmp(&b.chars().count())
-                .then_with(|| a.cmp(b)),
-            (false, false) => Ordering::Equal,
-        };
+        if !self.enabled || self.criteria.is_empty() {
+            return Ordering::Equal;
+        }
+        let mut ord = Ordering::Equal;
+        for criterion in &self.criteria {
+            let cmp = match criterion.sort_type {
+                SortType::ByName => a.cmp(b),
+                SortType::ByLength => a.chars().count().cmp(&b.chars().count()),
+            };
+            let cmp = if criterion.inverse {
+                cmp.reverse()
+            } else {
+                cmp
+            };
+            if cmp != Ordering::Equal {
+                ord = cmp;
+                break;
+            }
+        }
+        if ord == Ordering::Equal {
+            ord = a.cmp(b);
+        }
         if self.reverse { ord.reverse() } else { ord }
     }
 }
 
-/// Узел дерева ключей.
+/// Tree key node.
 pub struct Node {
-    /// Последний сегмент пути.
+    /// Last path segment.
     pub name: String,
-    /// Полный путь через точку.
+    /// Full dot-separated path.
     pub path: String,
-    /// Есть ли у ключа перевод.
+    /// Whether the key has a translation.
     pub leaf: bool,
     pub children: Vec<Node>,
 }
 
-/// Строка дерева — одна отображаемая строка списка ключей.
+/// Tree row — one displayed line of the key list.
 pub struct Row {
     pub path: String,
     pub name: String,
-    /// Ветки и отступы перед именем: `│   ├── `.
+    /// Branches and indent before the name: `│   ├── `.
     pub prefix: String,
-    /// Есть ли у ключа перевод.
+    /// Whether the key has a translation.
     pub leaf: bool,
-    /// Сколько ключей скрыто в свёрнутой группе.
-    #[allow(dead_code)]
-    pub hidden: usize,
 }
 
-/// Дерево ключей и его плоский список строк.
+/// Key tree and its flat list of rows.
 pub struct KeyTree {
     pub rows: Vec<Row>,
 }
 
 impl KeyTree {
-    /// Собирает дерево по списку ключей.
+    /// Builds the tree from a list of keys.
     ///
-    /// `sort` задаёт порядок групп и ключей внутри них, `collapsed` — пути
-    /// свёрнутых групп, содержимое которых в список не попадает.
+    /// `sort` sets the order of groups and keys inside them, `collapsed` —
+    /// paths of collapsed groups whose contents don't enter the list.
     pub fn build(keys: &[String], sort: &SortOptions, collapsed: &HashSet<String>) -> KeyTree {
         let mut roots = Vec::new();
         for key in keys {
@@ -96,11 +128,6 @@ impl KeyTree {
                 name: root.name.clone(),
                 prefix: String::new(),
                 leaf: root.leaf,
-                hidden: if is_collapsed {
-                    count_leaves(&root.children)
-                } else {
-                    0
-                },
             });
             if is_collapsed {
                 continue;
@@ -113,21 +140,10 @@ impl KeyTree {
     pub fn row(&self, idx: usize) -> Option<&Row> {
         self.rows.get(idx)
     }
-
-    /// Ключи-потомки ветки (включая её саму, если это лист).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn leaves(&self, path: &str) -> Vec<String> {
-        let prefix = format!("{path}.");
-        self.rows
-            .iter()
-            .filter(|row| row.leaf && (row.path == path || row.path.starts_with(&prefix)))
-            .map(|row| row.path.clone())
-            .collect()
-    }
 }
 
-/// Все группы дерева — пути, которые являются не последним сегментом ключа.
-/// Список не зависит от того, какие группы свёрнуты.
+/// All groups of the tree — paths that are not the last segment of a key.
+/// The list does not depend on which groups are collapsed.
 pub fn groups(keys: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for key in keys {
@@ -168,7 +184,7 @@ fn insert(nodes: &mut Vec<Node>, parts: &[&str], parent: &str) {
     }
 }
 
-/// Сортирует группы и ключи внутри них.
+/// Sort groups and keys within them.
 fn sort_tree(nodes: &mut [Node], sort: &SortOptions) {
     nodes.sort_by(|a, b| sort.compare(&a.name, &b.name));
     for node in nodes.iter_mut() {
@@ -181,17 +197,11 @@ fn collect(nodes: &[Node], prefix: &str, collapsed: &HashSet<String>, rows: &mut
         let last = i + 1 == nodes.len();
         let connector = if last { "└── " } else { "├── " };
         let is_collapsed = collapsed.contains(&node.path);
-        let hidden = if is_collapsed {
-            count_leaves(&node.children)
-        } else {
-            0
-        };
         rows.push(Row {
             path: node.path.clone(),
             name: node.name.clone(),
             prefix: format!("{prefix}{connector}"),
             leaf: node.leaf,
-            hidden,
         });
         if is_collapsed {
             continue;
@@ -201,7 +211,8 @@ fn collect(nodes: &[Node], prefix: &str, collapsed: &HashSet<String>, rows: &mut
     }
 }
 
-/// Сколько ключей спрятано в поддереве.
+/// How many keys are hidden in the subtree.
+#[allow(dead_code)]
 fn count_leaves(nodes: &[Node]) -> usize {
     nodes
         .iter()
@@ -270,8 +281,8 @@ mod tests {
                 "settings.about",
             ]),
             &SortOptions {
-                alpha: false,
-                length: false,
+                enabled: false,
+                criteria: Vec::new(),
                 reverse: false,
                 missing_first: false,
             },
@@ -305,26 +316,6 @@ mod tests {
         );
 
         assert_eq!(rows_of(&tree), vec!["settings", "├── about", "└── menu"]);
-        let menu = tree
-            .rows
-            .iter()
-            .find(|row| row.name == "menu")
-            .expect("menu");
-        assert_eq!(menu.hidden, 1);
-    }
-
-    #[test]
-    fn leaves_of_branch_are_collected() {
-        let tree = KeyTree::build(
-            &keys(&["a.b", "a.c.d", "e"]),
-            &SortOptions::all(),
-            &HashSet::new(),
-        );
-        assert_eq!(
-            tree.leaves("a"),
-            vec!["a.b".to_string(), "a.c.d".to_string()]
-        );
-        assert_eq!(tree.leaves("e"), vec!["e".to_string()]);
     }
 
     #[test]
@@ -332,8 +323,11 @@ mod tests {
         let by_length = KeyTree::build(
             &keys(&["bb", "a", "ccc"]),
             &SortOptions {
-                alpha: false,
-                length: true,
+                enabled: true,
+                criteria: vec![SortCriterion {
+                    sort_type: SortType::ByLength,
+                    inverse: false,
+                }],
                 reverse: false,
                 missing_first: false,
             },
@@ -344,8 +338,11 @@ mod tests {
         let by_alpha = KeyTree::build(
             &keys(&["bb", "a", "ccc"]),
             &SortOptions {
-                alpha: true,
-                length: false,
+                enabled: true,
+                criteria: vec![SortCriterion {
+                    sort_type: SortType::ByName,
+                    inverse: false,
+                }],
                 reverse: false,
                 missing_first: false,
             },
@@ -356,8 +353,8 @@ mod tests {
         let unsorted = KeyTree::build(
             &keys(&["bb", "a", "ccc"]),
             &SortOptions {
-                alpha: false,
-                length: false,
+                enabled: true,
+                criteria: Vec::new(),
                 reverse: false,
                 missing_first: false,
             },

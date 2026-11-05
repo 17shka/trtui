@@ -1,0 +1,134 @@
+# Интерфейс trtui — английский.
+# Ключи локализуются файлом: rust-i18n читает все *.yml из каталога locales.
+# Чтобы добавить язык интерфейса, создайте рядом файл <код>.yml с теми же
+# ключами — код приложения менять не нужно.
+#
+# В переводах нет названий клавиш: подсказки собираются в коде из таблицы
+# клавиш (src/bindings.rs), поэтому переназначение клавиш не ломает тексты.
+
+panel:
+  languages: "Languages"
+  keys: "Keys"
+  translations: "Translations"
+
+hint:
+  no_keys: "No keys yet — add the first one"
+  no_langs: "No languages yet — add the first one"
+  select_key: "Select a key"
+
+table:
+  lang: "Language"
+  key: "Key"
+  translation: "Translation"
+  value: "Value"
+
+value:
+  empty: "—"
+  none: "(empty)"
+
+# Режимы сортировки в заголовках панелей.
+sort:
+  alpha: "A-Z"
+  length: "length"
+  reverse: "rev"
+  missing: "miss"
+
+# Форматы файла локализации.
+format:
+  ## fsdsdf
+  yml_v1: "separate file per language"
+  yml_v2: "single file for all languages"
+  toml_v1: "separate file per language"
+  toml_v2: "single file for all languages"
+  json_v1: "separate file per language"
+  json_v2: "single file for all languages"
+  ftl_v1: "separate file per language"
+  csv_v1: "single file for all languages"
+
+# Названия действий для подсказок внизу экрана.
+action:
+  panel: "panel"
+  select: "select"
+  add: "add"
+  delete: "delete"
+  rename: "rename"
+  edit: "edit"
+  collapse: "fold groups"
+  order: "panel order"
+  duplicate: "copy catalog"
+  sort_alpha: "A-Z"
+  sort_length: "length"
+  sort_reverse: "reverse order"
+  sort_missing: "missing first"
+  search: "search"
+  search_all: "search all"
+  save: "save"
+  open: "open"
+  quit: "quit"
+  apply: "apply"
+  cancel: "cancel"
+  yes: "yes"
+  no: "no"
+  lang: "language"
+  new: "new editor"
+  comments: "comments"
+  save_open: "Save and Open"
+  dont_save_open: "Don't Save and Open"
+
+dialog:
+  new_key: "New key"
+  rename_key: "Rename key: %{key}"
+  new_lang: "New language"
+  rename_lang: "Rename language: %{lang}"
+  edit_translation: "Translation [%{lang}] · %{key}"
+  delete_key: "Delete key"
+  delete_key_q: "Delete key «%{key}»?"
+  delete_lang: "Delete language"
+  delete_lang_q: "Delete language %{lang}?"
+  quit: "Exit"
+  quit_q: "There are unsaved changes. Save and exit?"
+  new_editor: "New editor"
+  new_editor_q: "There are unsaved changes. Save and open new editor?"
+  save_as: "Save as"
+  open: "Open localization"
+  open_folder: "Open localization folder"
+  filter_locale: "Localization files"
+  filter_all: "All files"
+  path: "Path"
+  format: "Format"
+
+# Поиск.
+search:
+  title: "Search"
+  panel: "Search in panel"
+  all: "Search everywhere"
+  hint: "Enter — keep · Esc — clear"
+
+error:
+  read: "Cannot read %{path}: %{error}"
+  write: "Cannot write %{path}: %{error}"
+  remove: "Cannot remove %{path}: %{error}"
+  create_dir: "Cannot create directory %{path}: %{error}"
+  parse: "Cannot parse %{path}: %{error}"
+  not_mapping: "%{path}: expected a mapping"
+  no_target: "No file selected — use save as"
+
+msg:
+  file_missing: "%{path} does not exist — a new one will be created"
+  opened: "Opened %{path}"
+  empty_input: "Empty input"
+  key_added: "Key added: %{key}"
+  key_exists: "Key already exists: %{key}"
+  key_renamed: "Renamed %{old} → %{new}"
+  lang_invalid: "Invalid language code"
+  lang_added: "Language added: %{lang}"
+  lang_exists: "Language already exists: %{lang}"
+  lang_renamed: "Renamed %{old} → %{new}"
+  renamed: "Renamed %{old} → %{new}"
+  lang_switched: "Interface language: %{lang}"
+  translation_set: "[%{lang}] %{key} = %{value}"
+  key_deleted: "Key deleted: %{key}"
+  lang_deleted: "Language deleted: %{lang}"
+  duplicated: "Built-in catalog copied"
+  sorted: "Sorting: %{sort}"
+  saved: "Saved to %{path}"

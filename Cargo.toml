@@ -1,0 +1,20 @@
+[package]
+name = "trtui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ratatui = "0.30.2" # terminal ui
+rust-i18n = "4.2.4" # localization
+serde_yaml = "0.9" # чтение/запись файлов локалей
+serde_json = "1" # формат json
+toml = "1.2" # формат toml
+sys-locale = "0.3" # системная локаль для языка интерфейса
+thiserror = "2" # enum-ошибки с контекстом
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossterm = "0.29.0"
+rfd = "0.17" # системное окно выбора файла
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ratzilla = "0.3.1"

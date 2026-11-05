@@ -2253,7 +2253,10 @@ dependencies = [
 name = "trtui"
 version = "0.1.0"
 dependencies = [
+ "console_error_panic_hook",
+ "critical-section",
  "crossterm",
+ "js-sys",
  "ratatui",
  "ratzilla",
  "rfd",
@@ -2263,6 +2266,9 @@ dependencies = [
  "sys-locale",
  "thiserror 2.0.21",
  "toml 1.2.0+spec-1.1.0",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

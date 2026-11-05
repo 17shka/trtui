@@ -1,16 +1,15 @@
 ﻿use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use crossterm::event::{
-    self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-};
-use ratatui::DefaultTerminal;
 use rust_i18n::{set_locale, t};
 
 use crate::bindings::{self, Action};
 use crate::i18n;
+use crate::platform::{self, DefaultTerminal, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::store::{Format, Store, StoreError};
 use crate::tree::{KeyTree, SortCriterion, SortOptions, SortType};
 use crate::ui;
@@ -786,6 +785,8 @@ fn placeholders(text: &str) -> Vec<String> {
 }
 
 /// rust-i18n placeholders: `%{name}`.
+/// Run the application event loop (desktop — synchronous).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(
     mut terminal: DefaultTerminal,
     path: Option<PathBuf>,
@@ -801,34 +802,142 @@ pub fn run(
             terminal = native_dialog(terminal, action, &mut app)?;
             continue;
         }
-        if event::poll(Duration::from_millis(250))?
-            && let event = event::read()?
-            && let Event::Key(key) = event
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key);
+        if platform::poll(Duration::from_millis(250))? {
+            let platform::Event::Key(key) = platform::read()?;
+            if key.kind == KeyEventKind::Press {
+                app.handle_key(key);
+            }
         }
     }
     Ok(())
 }
 
-/// System file dialog: terminal is temporarily disabled.
+/// Run the application event loop (Web/WASM — callback-based).
+#[allow(clippy::type_complexity)]
+#[cfg(target_arch = "wasm32")]
+pub fn run(
+    mut terminal: DefaultTerminal,
+    path: Option<PathBuf>,
+    default_langs: Vec<String>,
+    ui_locales: Vec<String>,
+    ui_lang: String,
+) -> io::Result<()> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::Closure;
+    use web_sys::window;
+
+    use ratzilla::WebRenderer;
+
+    let app = Rc::new(RefCell::new(App::new(
+        path,
+        &default_langs,
+        ui_locales,
+        ui_lang,
+    )));
+    let app_for_key = app.clone();
+
+    // Register key event callback.
+    terminal
+        .on_key_event(move |key_event| {
+            let mut app = app_for_key.borrow_mut();
+            let key = crate::platform::convert_key(key_event);
+            if key.kind == KeyEventKind::Press {
+                app.handle_key(key);
+            }
+
+            // Handle file dialogs triggered by key press.
+            if let Some(action) = app.native.take() {
+                let app_clone = app_for_key.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let path = match action {
+                        NativeAction::OpenFile => {
+                            platform::open_file_dialog_async(
+                                &t!("dialog.open"),
+                                &[
+                                    (
+                                        &t!("dialog.filter_locale"),
+                                        &["yml", "yaml", "toml", "json"] as &[&str],
+                                    ),
+                                    (&t!("dialog.filter_all"), &["*"] as &[&str]),
+                                ],
+                            )
+                            .await
+                        }
+                        NativeAction::OpenFolder => {
+                            platform::open_folder_dialog_async(&t!("dialog.open_folder")).await
+                        }
+                        NativeAction::Save(format) => {
+                            platform::save_file_dialog_async(
+                                &t!("dialog.save_as"),
+                                default_file_name(format),
+                                &[],
+                            )
+                            .await
+                        }
+                    };
+                    if let Some(path) = path {
+                        match action {
+                            NativeAction::OpenFile | NativeAction::OpenFolder => {
+                                app_clone.borrow_mut().open_path(path);
+                            }
+                            NativeAction::Save(format) => {
+                                app_clone.borrow_mut().save_to(path, format);
+                            }
+                        }
+                    }
+                });
+            }
+        })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    // Set up animation frame render loop.
+    let app_for_draw = app.clone();
+    let f: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+    let g = f.clone();
+
+    *g.borrow_mut() = Some(Closure::wrap(Box::new(move || {
+        let app = app_for_draw.borrow();
+        if app.quit {
+            return;
+        }
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &app);
+            })
+            .unwrap();
+
+        // Request next frame.
+        if let Some(win) = window() {
+            let _ =
+                win.request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref());
+        }
+    }) as Box<dyn FnMut()>));
+
+    if let Some(win) = window() {
+        let _ = win.request_animation_frame(g.borrow().as_ref().unwrap().as_ref().unchecked_ref());
+    }
+
+    Ok(())
+}
+
+/// System file dialog: terminal is temporarily disabled (desktop — synchronous).
+#[cfg(not(target_arch = "wasm32"))]
 fn native_dialog(
     _terminal: DefaultTerminal,
     action: NativeAction,
     app: &mut App,
 ) -> io::Result<DefaultTerminal> {
-    ratatui::restore();
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    platform::restore();
     let path = match action {
         NativeAction::OpenFile => open_file_dialog(),
         NativeAction::OpenFolder => open_folder_dialog(),
-        NativeAction::Save(format) => rfd::FileDialog::new()
-            .set_title(t!("dialog.save_as"))
-            .set_file_name(default_file_name(format))
-            .save_file(),
+        NativeAction::Save(format) => {
+            platform::save_file_dialog(&t!("dialog.save_as"), default_file_name(format), &[])
+        }
     };
-    let terminal = ratatui::init();
+    let terminal = platform::init()?;
     if let Some(path) = path {
         match action {
             NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
@@ -838,7 +947,43 @@ fn native_dialog(
     Ok(terminal)
 }
 
-/// Open file dialog for localization files.
+/// System file dialog: terminal is temporarily disabled (Web/WASM — asynchronous).
+#[allow(dead_code)]
+#[cfg(target_arch = "wasm32")]
+async fn native_dialog_wasm(action: NativeAction, app: &mut App) -> io::Result<()> {
+    let path = match action {
+        NativeAction::OpenFile => {
+            platform::open_file_dialog_async(
+                &t!("dialog.open"),
+                &[
+                    (
+                        &t!("dialog.filter_locale"),
+                        &["yml", "yaml", "toml", "json"] as &[&str],
+                    ),
+                    (&t!("dialog.filter_all"), &["*"] as &[&str]),
+                ],
+            )
+            .await
+        }
+        NativeAction::OpenFolder => {
+            platform::open_folder_dialog_async(&t!("dialog.open_folder")).await
+        }
+        NativeAction::Save(format) => {
+            platform::save_file_dialog_async(&t!("dialog.save_as"), default_file_name(format), &[])
+                .await
+        }
+    };
+    if let Some(path) = path {
+        match action {
+            NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
+            NativeAction::Save(format) => app.save_to(path, format),
+        }
+    }
+    Ok(())
+}
+
+/// Open file dialog for localization files (desktop).
+#[cfg(not(target_arch = "wasm32"))]
 fn open_file_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(t!("dialog.open"))
@@ -847,7 +992,8 @@ fn open_file_dialog() -> Option<PathBuf> {
         .pick_file()
 }
 
-/// Open folder dialog for localization folder.
+/// Open folder dialog for localization folder (desktop).
+#[cfg(not(target_arch = "wasm32"))]
 fn open_folder_dialog() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title(t!("dialog.open_folder"))
@@ -2252,8 +2398,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEventState;
-    use crossterm::event::KeyModifiers;
+    use crate::platform::KeyEventState;
+    use crate::platform::KeyModifiers;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(name);

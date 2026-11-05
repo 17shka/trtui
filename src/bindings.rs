@@ -7,7 +7,7 @@
 //! Letters are compared case-insensitively — enabled Caps Lock shouldn't
 //! break control.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::platform::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Application actions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -287,8 +287,8 @@ pub fn nav_delta(event: &KeyEvent) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyEventKind;
-    use crossterm::event::KeyEventState;
+    use crate::platform::KeyEventKind;
+    use crate::platform::KeyEventState;
 
     fn event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent {

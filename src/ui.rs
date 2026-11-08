@@ -1,56 +1,92 @@
-﻿use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Margin, Position, Rect};
+//! Rendering.
+//!
+//! The interface is three panels in the order chosen by [`PanelOrder`], a
+//! status line and the bottom key hints. Lists are drawn with the selection
+//! state kept in [`App`]; dialogs reuse the `ratatui-interact` input, list
+//! picker and checkbox widgets.
+
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
 };
+use ratatui_interact::components::{Input, InputStyle, ListPicker, ListPickerStyle};
 use rust_i18n::t;
 
-use crate::app::{App, ConfirmKind, InputKind, Mode, Panel, PanelOrder, TranslationState};
+use crate::app::{App, ConfirmKind, InputKind, Mode, Panel, PanelOrder, Picker, TranslationState};
 use crate::bindings::{self, Action};
+use crate::i18n;
 use crate::store::Format;
+use crate::tree::SortDirection;
 
-/// Bottom hints: action and its text from translations.
-const HELP: &[(Action, &str)] = &[
-    (Action::FocusNext, "action.panel"),
-    (Action::Navigate, "action.select"),
-    (Action::Add, "action.add"),
-    (Action::Delete, "action.delete"),
-    (Action::Rename, "action.rename"),
-    (Action::Edit, "action.edit"),
-    (Action::ToggleAllGroups, "action.collapse"),
-    (Action::ToggleOrder, "action.order"),
-    (Action::Duplicate, "action.duplicate"),
-    (Action::SortPanel, "action.sort_panel"),
-    (Action::Search, "action.search"),
-    (Action::Save, "action.save"),
-    (Action::Open, "action.open"),
-    (Action::Quit, "action.quit"),
-    (Action::SwitchLanguage, "action.lang"),
-    (Action::NewEditor, "action.new"),
+/// Bottom hints: actions in display order.
+const HELP: &[Action] = &[
+    Action::FocusNext,
+    Action::Navigate,
+    Action::Add,
+    Action::Delete,
+    Action::Rename,
+    Action::Edit,
+    Action::ToggleGroup,
+    Action::ToggleAllGroups,
+    Action::ToggleOrder,
+    Action::SortPanel,
+    Action::Search,
+    Action::Save,
+    Action::Open,
+    Action::Quit,
+    Action::SwitchLanguage,
+    Action::NewEditor,
 ];
 
-/// Translate an action hint key into the current interface language.
-fn action_label(key: &str) -> String {
-    match key {
-        "action.panel" => t!("action.panel").to_string(),
-        "action.select" => t!("action.select").to_string(),
-        "action.add" => t!("action.add").to_string(),
-        "action.delete" => t!("action.delete").to_string(),
-        "action.rename" => t!("action.rename").to_string(),
-        "action.edit" => t!("action.edit").to_string(),
-        "action.collapse" => t!("action.collapse").to_string(),
-        "action.order" => t!("action.order").to_string(),
-        "action.duplicate" => t!("action.duplicate").to_string(),
-        "action.sort_panel" => t!("action.sort_panel").to_string(),
-        "action.search" => t!("action.search").to_string(),
-        "action.save" => t!("action.save").to_string(),
-        "action.open" => t!("action.open").to_string(),
-        "action.quit" => t!("action.quit").to_string(),
-        "action.lang" => t!("action.lang").to_string(),
-        "action.new" => t!("action.new").to_string(),
-        _ => key.to_string(),
+/// Keys panel maximal width.
+const KEYS_MAX_WIDTH: u16 = 40;
+
+pub fn draw(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+
+    let items: Vec<String> = HELP
+        .iter()
+        .map(|action| {
+            format!(
+                "{} {}",
+                bindings::hint(*action),
+                i18n::action_label(*action)
+            )
+        })
+        .collect();
+    let items_per_row = help_items_per_row(&items, area.width as usize);
+    let help_height = if items_per_row == 0 {
+        0
+    } else {
+        items.len().div_ceil(items_per_row)
+    };
+
+    // The status line is shown only when there is something to report.
+    let status_height = if app.message.is_some() { 1 } else { 0 };
+    let chunks = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_height),
+        Constraint::Length(help_height as u16),
+    ])
+    .split(area);
+
+    draw_main(frame, app, chunks[0]);
+    if status_height > 0 {
+        draw_status(frame, app, chunks[1]);
+    }
+    draw_help(frame, chunks[2], &items, items_per_row);
+
+    match &app.mode {
+        Mode::Normal | Mode::Search => {}
+        Mode::Input(kind) => draw_input(frame, app, kind, area),
+        Mode::Confirm(kind) => draw_confirm(frame, kind, area),
+        Mode::SelectLang(_) => draw_select_lang(frame, app, area),
+        Mode::Format(_) => draw_formats(frame, app, area),
+        Mode::OpenChoice(_) => draw_open_choice(frame, app, area),
+        Mode::SortPanel { .. } => draw_sort_panel(frame, app, area),
     }
 }
 
@@ -61,56 +97,18 @@ fn help_items_per_row(items: &[String], available_width: usize) -> usize {
     }
     let mut items_per_row = 1usize;
     let mut used = 0usize;
+    let mut previous = false;
     for (i, item) in items.iter().enumerate() {
-        let need = item.len() + if i > 0 { 3 } else { 0 };
+        let width = item.chars().count();
+        let need = width + if previous { 3 } else { 0 };
         if used + need > available_width && i > 0 {
             break;
         }
         used += need;
         items_per_row = i + 1;
+        previous = true;
     }
     items_per_row.min(items.len())
-}
-
-/// Keys panel maximal width.
-const KEYS_MAX_WIDTH: u16 = 40;
-
-pub fn draw(frame: &mut Frame, app: &App) {
-    let area = frame.area();
-
-    // Calculate hint area height so all keys fit.
-    let items: Vec<String> = HELP
-        .iter()
-        .map(|(action, label)| format!("{} {}", bindings::hint(*action), action_label(label)))
-        .collect();
-    let items_per_row = help_items_per_row(&items, area.width as usize);
-    let help_height = if items_per_row > 0 {
-        items.len().div_ceil(items_per_row)
-    } else {
-        0
-    };
-
-    let chunks = Layout::vertical([
-        Constraint::Min(0),
-        Constraint::Length(1),
-        Constraint::Length(help_height as u16),
-    ])
-    .split(area);
-
-    draw_main(frame, app, chunks[0]);
-    draw_status(frame, app, chunks[1]);
-    draw_help(frame, chunks[2], &items, items_per_row);
-
-    match &app.mode {
-        Mode::Normal => {}
-        Mode::Input(kind) => draw_input(frame, app, kind, area),
-        Mode::Confirm(kind) => draw_confirm(frame, kind, area),
-        Mode::Search => {}
-        Mode::SelectLang { .. } => draw_select_lang(frame, app, area),
-        Mode::Format { .. } => draw_formats(frame, app, area),
-        Mode::OpenChoice => draw_open_choice(frame, app, area),
-        Mode::SortPanel { .. } => draw_sort_panel(frame, app, area),
-    }
 }
 
 fn border_style(focused: bool) -> Style {
@@ -121,208 +119,107 @@ fn border_style(focused: bool) -> Style {
     }
 }
 
-/// Panels: in first mode — languages, keys, translations; in second — keys and translations (languages visible in translations table).
+/// Main panels in screen order; each panel gets a search field while searching.
 fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
-    let search_active = app.search.is_some();
+    let panels = app.panels();
+    let constraints = panels.iter().map(|panel| match panel {
+        Panel::Languages => Constraint::Length(langs_width(app)),
+        Panel::Keys => Constraint::Length(keys_width(app)),
+        Panel::Translations => Constraint::Fill(1),
+    });
+    let cols = Layout::horizontal(constraints).split(area);
 
-    match app.order {
-        PanelOrder::LanguagesFirst => {
-            let cols = Layout::horizontal([
-                Constraint::Length(langs_width(app)),
-                Constraint::Length(keys_width(app)),
-                Constraint::Fill(1),
-            ])
-            .split(area);
-
-            let mut areas = [cols[0], cols[1], cols[2]];
-
-            if search_active {
-                let split0 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[0]);
-                let split1 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[1]);
-                let split2 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[2]);
-                areas[0] = split0[1];
-                areas[1] = split1[1];
-                areas[2] = split2[1];
-                let search = app.search.as_ref().expect("search is active");
-                draw_search_input(
-                    frame,
-                    app,
-                    split0[0],
-                    Panel::Languages,
-                    search.panel == Panel::Languages,
-                );
-                draw_search_input(
-                    frame,
-                    app,
-                    split1[0],
-                    Panel::Keys,
-                    search.panel == Panel::Keys,
-                );
-                draw_search_input(
-                    frame,
-                    app,
-                    split2[0],
-                    Panel::Translations,
-                    search.panel == Panel::Translations,
-                );
-            }
-
-            draw_lang_list(frame, app, areas[0]);
-            draw_key_tree(frame, app, areas[1]);
-            draw_translations(frame, app, areas[2]);
-        }
-        PanelOrder::KeysFirst => {
-            let cols = Layout::horizontal([
-                Constraint::Length(keys_width(app)),
-                Constraint::Length(langs_width(app)),
-                Constraint::Fill(1),
-            ])
-            .split(area);
-
-            let mut areas = [cols[0], cols[1], cols[2]];
-
-            if search_active {
-                let split0 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[0]);
-                let split1 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[1]);
-                let split2 =
-                    Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(cols[2]);
-                areas[0] = split0[1];
-                areas[1] = split1[1];
-                areas[2] = split2[1];
-                let search = app.search.as_ref().expect("search is active");
-                draw_search_input(
-                    frame,
-                    app,
-                    split0[0],
-                    Panel::Keys,
-                    search.panel == Panel::Keys,
-                );
-                draw_search_input(
-                    frame,
-                    app,
-                    split1[0],
-                    Panel::Languages,
-                    search.panel == Panel::Languages,
-                );
-                draw_search_input(
-                    frame,
-                    app,
-                    split2[0],
-                    Panel::Translations,
-                    search.panel == Panel::Translations,
-                );
-            }
-
-            draw_key_tree(frame, app, areas[0]);
-            draw_lang_list(frame, app, areas[1]);
-            draw_translations(frame, app, areas[2]);
+    for (panel, col) in panels.iter().zip(cols.iter()) {
+        let content = if app.search.is_some() {
+            let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(*col);
+            draw_search_input(frame, app, rows[0], *panel);
+            rows[1]
+        } else {
+            *col
+        };
+        match panel {
+            Panel::Languages => draw_lang_list(frame, app, content),
+            Panel::Keys => draw_key_tree(frame, app, content),
+            Panel::Translations => draw_translations(frame, app, content),
         }
     }
 }
 
-/// Search field at the beginning of the panel.
-/// `active` — true if this panel is currently receiving input.
-fn draw_search_input(frame: &mut Frame, app: &App, area: Rect, panel: Panel, active: bool) {
-    let search = app.search.as_ref().expect("search is active");
-    let query: String = search
-        .queries
-        .get(&panel)
-        .map(|q| q.chars().collect())
-        .unwrap_or_default();
-    let cursor = search.cursors.get(&panel).copied().unwrap_or(0);
-
-    let border_color = if active { Color::Cyan } else { Color::DarkGray };
-    let title_color = if active { Color::Cyan } else { Color::DarkGray };
-
-    let block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("search.title")),
-            Style::default()
-                .fg(title_color)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(border_color));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let max_w = inner.width.saturating_sub(2) as usize;
-    let start = if cursor < max_w {
-        0
-    } else {
-        cursor + 1 - max_w
+/// Search field at the beginning of a panel.
+fn draw_search_input(frame: &mut Frame, app: &App, area: Rect, panel: Panel) {
+    let Some(search) = app.search.as_ref() else {
+        return;
     };
-    let shown: String = query.chars().skip(start).take(max_w).collect();
-    let cur_off = (cursor - start) as u16;
-
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(spans_with_placeholders(
-        &shown,
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
-
-    // Cursor only in active search panel and only if search is not fixed.
-    if active && !search.fixed {
-        frame.set_cursor_position(Position::new(inner.x + 1 + cur_off, inner.y));
-    }
+    let mut state = search.input(panel).cloned().unwrap_or_default();
+    state.focused = search.panel == panel && !search.fixed;
+    let color = if search.panel == panel {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let style = InputStyle::default()
+        .focused_border(color)
+        .unfocused_border(color);
+    let title = t!("search.title").to_string();
+    Input::new(&state)
+        .label(&title)
+        .style(style)
+        .render_stateful(frame, area);
 }
 
-/// Keys panel takes exactly as much space as the tree needs.
-/// The tree is drawn with selection indent and border — that is also included in width.
+/// Width of the keys panel: as much as the tree needs, within limits.
 fn keys_width(app: &App) -> u16 {
     let needed = app
         .tree
         .rows
         .iter()
-        .map(|row| row.prefix.chars().count() + row.name.chars().count())
+        .map(|row| row.prefix.chars().count() + row.name.chars().count() + 2)
         .max()
         .unwrap_or(0) as u16;
-    (needed + 4).min(KEYS_MAX_WIDTH)
+    let title = format!(" {} — {} ", t!("panel.keys"), app.store.keys.len());
+    let min_width = title.chars().count() as u16;
+    (needed + 4).max(min_width).min(KEYS_MAX_WIDTH)
 }
 
-/// Languages panel takes exactly as much space as the language list needs.
-/// Calculated from the longest language row: code + translated/total count.
-/// Includes borders (2) and highlight symbol "▌ " (2).
+/// Width of the languages panel: the longest code plus its counter.
 fn langs_width(app: &App) -> u16 {
     let needed = app
         .lang_rows()
         .iter()
         .map(|row| {
             row.code.chars().count()
-                + 1 // space
+                + 1
                 + row.translated.to_string().chars().count()
-                + 1 // "/"
+                + 1
                 + row.total.to_string().chars().count()
+                + 3
         })
         .max()
         .unwrap_or(0) as u16;
-    (needed + 4).min(KEYS_MAX_WIDTH)
+    let title = format!(" {} ", t!("panel.languages"));
+    let min_width = title.chars().count() as u16;
+    (needed + 4).max(min_width).min(KEYS_MAX_WIDTH)
 }
 
 /// Languages list: code and translated key count.
 fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Panel::Languages;
-    let items: Vec<ListItem> = app
-        .lang_rows()
+    let rows = app.lang_rows();
+    let items: Vec<ListItem> = rows
         .iter()
         .map(|row| {
-            // Language without translations — red, with partial — yellow.
             let code_style = match app.lang_state(&row.code) {
                 TranslationState::Complete => Style::default(),
                 TranslationState::Partial => Style::default().fg(Color::Yellow),
                 TranslationState::Missing => Style::default().fg(Color::Red),
             };
-            let mut spans = vec![Span::styled(row.code.clone(), code_style)];
-            spans.push(Span::styled(
-                format!(" {}/{}", row.translated, row.total),
-                Style::default().fg(Color::DarkGray),
-            ));
+            let spans = vec![
+                Span::styled(row.code.clone(), code_style),
+                Span::styled(
+                    format!(" {}/{}   ", row.translated, row.total),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -330,11 +227,7 @@ fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items)
         .block(
             Block::bordered()
-                .title(format!(
-                    " {} — {} ",
-                    t!("panel.languages"),
-                    app.store.langs.len()
-                ))
+                .title(format!(" {} ", t!("panel.languages")))
                 .border_style(border_style(focused)),
         )
         .highlight_style(
@@ -345,12 +238,12 @@ fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("▌ ");
 
     let mut state = ListState::default();
-    if !app.store.langs.is_empty() {
-        state.select(Some(app.lang_idx.min(app.store.langs.len() - 1)));
+    if !rows.is_empty() {
+        state.select(Some(app.lang_idx.min(rows.len() - 1)));
     }
     frame.render_stateful_widget(list, area, &mut state);
 
-    if app.store.langs.is_empty() {
+    if rows.is_empty() {
         render_hint(frame, area, &t!("hint.no_langs"));
     }
 }
@@ -358,14 +251,14 @@ fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
 /// Key tree: dot paths shown as hierarchy.
 fn draw_key_tree(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Panel::Keys;
+    let lang = app.selected_lang();
     let items: Vec<ListItem> = app
         .tree
         .rows
         .iter()
         .map(|row| {
-            // State depends on panel mode:
-            // «keys → translations» — by all languages;
-            // «languages → keys → translations» — by target language.
+            // «keys → translations» uses all languages, the other order uses
+            // the selected one.
             let state = if app.order == PanelOrder::KeysFirst {
                 if row.leaf {
                     app.key_state_all_langs(&row.path)
@@ -373,35 +266,23 @@ fn draw_key_tree(frame: &mut Frame, app: &App, area: Rect) {
                     app.group_state_all_langs(&row.path)
                 }
             } else {
-                match app.selected_lang() {
-                    Some(lang) => {
-                        if row.leaf {
-                            app.key_state_single_lang(&row.path, lang)
-                        } else {
-                            app.group_state_single_lang(&row.path, lang)
-                        }
-                    }
+                match &lang {
+                    Some(lang) if row.leaf => app.key_state_single_lang(&row.path, lang),
+                    Some(lang) => app.group_state_single_lang(&row.path, lang),
                     None => TranslationState::Complete,
                 }
             };
             let name_style = match state {
-                TranslationState::Complete => {
-                    if row.leaf {
-                        Style::default()
-                    } else {
-                        Style::default().fg(Color::DarkGray)
-                    }
-                }
+                TranslationState::Complete if row.leaf => Style::default(),
+                TranslationState::Complete => Style::default().fg(Color::DarkGray),
                 TranslationState::Partial => Style::default().fg(Color::Yellow),
                 TranslationState::Missing => Style::default().fg(Color::Red),
             };
 
-            let lines: Vec<Line> = vec![Line::from(vec![
+            ListItem::new(Line::from(vec![
                 Span::styled(row.prefix.clone(), Style::default().fg(Color::DarkGray)),
                 Span::styled(row.name.clone(), name_style),
-            ])];
-
-            ListItem::from(ratatui::text::Text::from(lines))
+            ]))
         })
         .collect();
 
@@ -434,49 +315,38 @@ fn draw_translations(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Panel::Translations;
     let rows_data = app.tr_rows();
 
-    let title = format!(" {} ", t!("panel.translations"));
-
     let rows: Vec<Row> = rows_data
         .iter()
         .map(|row| {
-            // Translation: placeholders highlighted, mismatch with source key — yellow.
-            let mut lines: Vec<Line> = Vec::new();
-
-            if row.is_group {
-                // Group: how many of its keys are translated.
+            let lines: Vec<Line> = if row.is_group {
                 let style = match row.state {
                     TranslationState::Complete => Style::default().fg(Color::DarkGray),
                     TranslationState::Partial => Style::default().fg(Color::Yellow),
                     TranslationState::Missing => Style::default().fg(Color::Red),
                 };
-                lines.push(Line::from(Span::styled(row.right.clone(), style)));
+                vec![Line::from(Span::styled(row.right.clone(), style))]
             } else if row.missing {
-                lines.push(Line::from(Span::styled(
+                vec![Line::from(Span::styled(
                     t!("value.empty").to_string(),
                     Style::default().fg(Color::DarkGray),
-                )));
+                ))]
             } else {
                 let style = if row.placeholders_differ {
                     Style::default().fg(Color::Yellow)
                 } else {
                     Style::default()
                 };
-                let spans = spans_with_placeholders(&row.right, style);
-
-                lines.push(Line::from(spans));
-            }
-
-            // Cell with multiple lines: comments on top, translation below.
+                vec![Line::from(spans_with_placeholders(&row.right, style))]
+            };
             Row::new(vec![Cell::from(ratatui::text::Text::from(lines))])
         })
         .collect();
 
-    // Both commands: one column — only translation, no header.
     let table = Table::new(rows, [Constraint::Min(0)])
         .column_spacing(1)
         .block(
             Block::bordered()
-                .title(title)
+                .title(format!(" {} ", t!("panel.translations")))
                 .border_style(border_style(focused)),
         )
         .row_highlight_style(Style::default().bg(Color::DarkGray));
@@ -492,92 +362,60 @@ fn draw_translations(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Sort settings panel: toggling modes and their order.
+/// Sort settings: one three-state checkbox row per field.
+///
+/// Enter cycles the selected rule, Left/Right move the row and Esc closes;
+/// changes are applied immediately.
 fn draw_sort_panel(frame: &mut Frame, app: &App, area: Rect) {
-    let active_sort = match app.focus {
-        Panel::Languages => &app.lang_sort,
-        _ => &app.key_sort,
+    let Mode::SortPanel { field: selected } = &app.mode else {
+        return;
     };
-    let (tab, selected) = match app.mode {
-        Mode::SortPanel { tab, selected } => (tab, selected),
-        _ => (0, 0),
+    let selected = *selected;
+    let config = app.sort_config();
+    let fields = config.ordered_fields();
+
+    let width = 48.min(area.width.saturating_sub(4)).max(30);
+    let height = (fields.len() as u16 + 3).min(area.height.saturating_sub(2));
+    let target = match app.sort_target() {
+        Panel::Languages => t!("panel.languages"),
+        _ => t!("panel.keys"),
     };
-    let options: Vec<(String, bool)> = match tab {
-        0 => vec![
-            (t!("sort.enabled").into_owned(), active_sort.enabled),
-            (
-                t!("sort.type.by_name").into_owned(),
-                active_sort
-                    .criteria
-                    .iter()
-                    .any(|c| c.sort_type == crate::tree::SortType::ByName),
-            ),
-            (
-                t!("sort.type.by_length").into_owned(),
-                active_sort
-                    .criteria
-                    .iter()
-                    .any(|c| c.sort_type == crate::tree::SortType::ByLength),
-            ),
-            (
-                t!("sort.missing_first").into_owned(),
-                active_sort.missing_first,
-            ),
-        ],
-        1 => vec![
-            (
-                t!("sort.type.by_name").into_owned(),
-                active_sort
-                    .criteria
-                    .iter()
-                    .find(|c| c.sort_type == crate::tree::SortType::ByName)
-                    .is_some_and(|c| c.inverse),
-            ),
-            (
-                t!("sort.type.by_length").into_owned(),
-                active_sort
-                    .criteria
-                    .iter()
-                    .find(|c| c.sort_type == crate::tree::SortType::ByLength)
-                    .is_some_and(|c| c.inverse),
-            ),
-        ],
-        _ => Vec::new(),
-    };
+    let title = format!("{} — {target}", t!("dialog.sort_panel"));
+    let inner = dialog_frame(frame, area, width, height, &title, Color::Cyan);
+    let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
-    let width = 42.min(area.width.saturating_sub(4));
-    let height = 12.min(area.height.saturating_sub(4));
-    let rect = centered_rect(width, height, area);
+    for (i, field) in fields.iter().enumerate() {
+        let y = parts[0].y + i as u16;
+        if y >= parts[0].bottom() {
+            break;
+        }
+        let (marker, marker_style) = match config.direction(*field) {
+            None => ("[ ]", Style::default().fg(Color::DarkGray)),
+            Some(SortDirection::Ascending) => ("[+]", Style::default().fg(Color::Green)),
+            Some(SortDirection::Descending) => ("[-]", Style::default().fg(Color::Yellow)),
+        };
+        let cursor = if *field == selected { "▌ " } else { "  " };
+        let label_style = if *field == selected {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let line = Line::from(vec![
+            Span::styled(cursor, Style::default().fg(Color::Yellow)),
+            Span::styled(marker, marker_style),
+            Span::raw(" "),
+            Span::styled(i18n::sort_field(*field), label_style),
+        ]);
+        frame.render_widget(
+            Paragraph::new(line),
+            Rect::new(parts[0].x, y, parts[0].width, 1),
+        );
+    }
 
-    frame.render_widget(Clear, rect);
-    frame.render_widget(
-        Block::bordered()
-            .title(format!(" {} ", t!("action.sort_panel")))
-            .border_style(border_style(true)),
-        rect,
-    );
-
-    let items: Vec<ListItem> = options
-        .iter()
-        .enumerate()
-        .map(|(i, (label, enabled))| {
-            let marker = if i == selected { "► " } else { "  " };
-            let state = if *enabled { "[x]" } else { "[ ]" };
-            ListItem::from(format!("{marker}{state} {}", label))
-        })
-        .collect();
-
-    let list = List::new(items);
-    frame.render_widget(
-        list,
-        rect.inner(Margin {
-            vertical: 1,
-            horizontal: 1,
-        }),
-    );
+    render_hint_at(frame, parts[1], &edit_close_hint());
 }
 
-/// Text with highlighted placeholders `%{name}`.
+/// Splits text into spans, highlighting rust-i18n placeholders.
 fn spans_with_placeholders(text: &str, style: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
@@ -606,34 +444,30 @@ fn spans_with_placeholders(text: &str, style: Style) -> Vec<Span<'static>> {
     spans
 }
 
-/// Bottom line: search, message, or sort modes.
+/// Bottom line: errors only.
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
-    let labels = app.sort_labels();
-    let line = if labels.is_empty() {
-        Line::default()
-    } else {
-        Line::from(Span::styled(
-            format!(" {}", t!("msg.sorted", sort = labels.join(", "))),
-            Style::default().fg(Color::DarkGray),
-        ))
+    let Some(message) = &app.message else {
+        return;
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!(" {message}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        area,
+    );
 }
 
-/// Bottom hints are collected from key table and action texts,
-/// so key names are not stored in translations.
+/// Bottom hints are collected from the key table and action texts.
 fn draw_help(frame: &mut Frame, area: Rect, items: &[String], items_per_row: usize) {
     if items.is_empty() {
         return;
     }
-
-    let n_cols = items_per_row;
-    let n_rows = items.len().div_ceil(n_cols);
-
+    let n_rows = items.len().div_ceil(items_per_row);
     let mut lines: Vec<Line> = Vec::new();
     for row in 0..n_rows {
         let mut cells = Vec::new();
-        for col in 0..n_cols {
+        for col in 0..items_per_row {
             let idx = col * n_rows + row;
             if idx < items.len() {
                 cells.push(items[idx].clone());
@@ -651,214 +485,173 @@ fn draw_help(frame: &mut Frame, area: Rect, items: &[String], items_per_row: usi
     );
 }
 
-/// Open source selection dialog: file or folder.
-fn draw_open_choice(frame: &mut Frame, _app: &App, area: Rect) {
-    let width = 28.min(area.width.saturating_sub(4)).max(24);
-    let dlg = centered_rect(width, 5, area);
-    frame.render_widget(Clear, dlg);
-
-    let block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("dialog.open")),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(dlg);
-    frame.render_widget(block, dlg);
-
-    let items = [
-        format!(" f — {}", t!("open.choice_file")),
-        format!(" d — {}", t!("open.choice_folder")),
-    ];
-    let text = items.join("   ");
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(Color::White)),
-        inner,
-    );
-
-    render_hint_at(
+/// Interface language selection menu with search.
+fn draw_select_lang(frame: &mut Frame, app: &App, area: Rect) {
+    let Mode::SelectLang(picker) = &app.mode else {
+        return;
+    };
+    let locales: Vec<String> = i18n::filter_locales(&app.ui_locales, picker.query.text())
+        .into_iter()
+        .cloned()
+        .collect();
+    draw_picker(
         frame,
-        Rect {
-            x: inner.x,
-            y: inner.y + inner.height.saturating_sub(1),
-            width: inner.width,
-            height: 1,
-        },
-        &format!("{} {}", bindings::hint(Action::Cancel), t!("action.cancel")),
+        area,
+        t!("dialog.language").as_ref(),
+        picker,
+        &locales,
+        &edit_close_hint(),
     );
 }
 
+/// File format selection window: the system save dialog opens next.
+fn draw_formats(frame: &mut Frame, app: &App, area: Rect) {
+    let Mode::Format(picker) = &app.mode else {
+        return;
+    };
+    let formats = Format::matching(picker.query.text());
+    let labels: Vec<String> = formats
+        .iter()
+        .map(|format| format.short_name().to_string())
+        .collect();
+    draw_picker(
+        frame,
+        area,
+        t!("dialog.format").as_ref(),
+        picker,
+        &labels,
+        &apply_cancel_hint(),
+    );
+}
+
+/// Dialog with a search field, a list and the given key hint.
+fn draw_picker(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    picker: &Picker,
+    items: &[String],
+    hint: &str,
+) {
+    let width = 60.min(area.width.saturating_sub(4)).max(30);
+    let height = (items.len() as u16 + 7)
+        .min(area.height.saturating_sub(2))
+        .max(8);
+    let inner = dialog_frame(frame, area, width, height, title, Color::Yellow);
+    let parts = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let title = t!("search.title").to_string();
+    let mut query = picker.query.clone();
+    query.focused = true;
+    Input::new(&query)
+        .label(&title)
+        .render_stateful(frame, parts[0]);
+
+    let mut list_state = picker.state.clone();
+    list_state.set_total(items.len());
+    list_state.ensure_visible(parts[1].height as usize);
+    let list = ListPicker::new(items, &list_state).style(list_style());
+    frame.render_widget(list, parts[1]);
+
+    render_hint_at(frame, parts[2], hint);
+}
+
+fn list_style() -> ListPickerStyle {
+    ListPickerStyle {
+        selected_style: Style::default()
+            .fg(Color::White)
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+        normal_style: Style::default(),
+        indicator: "▌ ",
+        indicator_empty: "  ",
+        bordered: false,
+        ..Default::default()
+    }
+}
+
+fn apply_cancel_hint() -> String {
+    format!(
+        "{} {}  ·  {} {}",
+        bindings::hint(Action::Apply),
+        i18n::action_label(Action::Apply),
+        bindings::hint(Action::Cancel),
+        i18n::action_label(Action::Cancel),
+    )
+}
+
+/// Hint for the sorting and interface language windows.
+fn edit_close_hint() -> String {
+    format!(
+        "{} {}  ·  {} {}",
+        bindings::hint(Action::Apply),
+        t!("action.edit"),
+        bindings::hint(Action::Cancel),
+        t!("action.close"),
+    )
+}
+
+/// Open source selection dialog: file or folder.
+fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
+    let Mode::OpenChoice(state) = &app.mode else {
+        return;
+    };
+    let items = [
+        t!("open.choice_file").to_string(),
+        t!("open.choice_folder").to_string(),
+    ];
+    let width = 36.min(area.width.saturating_sub(4)).max(24);
+    let height = 7.min(area.height.saturating_sub(2));
+    let inner = dialog_frame(
+        frame,
+        area,
+        width,
+        height,
+        t!("dialog.open_choice").as_ref(),
+        Color::Yellow,
+    );
+    let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+    let mut list_state = state.clone();
+    list_state.set_total(items.len());
+    list_state.ensure_visible(parts[0].height as usize);
+    let list = ListPicker::new(&items, &list_state).style(list_style());
+    frame.render_widget(list, parts[0]);
+    render_hint_at(frame, parts[1], &apply_cancel_hint());
+}
+
+/// Text input dialog with an apply/cancel hint.
 fn draw_input(frame: &mut Frame, app: &App, kind: &InputKind, area: Rect) {
     let title = match kind {
         InputKind::NewKey => t!("dialog.new_key").to_string(),
-        InputKind::RenameKey(key) => t!("dialog.rename_key", key = key).to_string(),
         InputKind::NewLang => t!("dialog.new_lang").to_string(),
-        InputKind::RenameLang(lang) => t!("dialog.rename_lang", lang = lang).to_string(),
+        InputKind::RenameKey(name) | InputKind::RenameLang(name) => {
+            t!("dialog.rename", name = name).to_string()
+        }
         InputKind::EditTranslation { key, lang } => {
             t!("dialog.edit_translation", lang = lang, key = key).to_string()
         }
     };
 
     let width = 64.min(area.width.saturating_sub(4)).max(20);
-    let dlg = centered_rect(width, 5, area);
-    frame.render_widget(Clear, dlg);
-
-    let block = Block::bordered()
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(dlg);
-    frame.render_widget(block, dlg);
-
-    let max_w = inner.width.saturating_sub(2) as usize;
-    let start = if app.cursor < max_w {
-        0
-    } else {
-        app.cursor + 1 - max_w
-    };
-    let shown: String = app.input.iter().skip(start).take(max_w).collect();
-    let cur_off = (app.cursor - start) as u16;
-
-    // Placeholders `%{name}` highlighted, as when viewing.
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(spans_with_placeholders(
-        &shown,
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
-    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
-
-    render_hint_at(
-        frame,
-        Rect {
-            x: inner.x,
-            y: inner.y + inner.height.saturating_sub(1),
-            width: inner.width,
-            height: 1,
-        },
-        &format!(
-            "{} {}  ·  {} {}",
-            bindings::hint(Action::Apply),
-            t!("action.apply"),
-            bindings::hint(Action::Cancel),
-            t!("action.cancel")
-        ),
-    );
-
-    frame.set_cursor_position(Position::new(inner.x + 1 + cur_off, inner.y));
-}
-
-/// File format selection window: then the system save dialog opens.
-fn draw_formats(frame: &mut Frame, app: &App, area: Rect) {
-    let query = match app.mode {
-        Mode::Format { ref query, .. } => query.clone(),
-        _ => String::new(),
-    };
-
-    // Filter formats by query.
-    let filtered: Vec<Format> = Format::ALL
-        .iter()
-        .filter(|f| {
-            let short = f.short_name().to_lowercase();
-            let q = query.to_lowercase();
-            short.contains(&q)
-        })
-        .copied()
-        .collect();
-
-    let width = 60.min(area.width.saturating_sub(4)).max(30);
-    let list_height = filtered.len().saturating_add(1) as u16;
-    let height = (list_height + 7).min(area.height.saturating_sub(2)).max(10);
-    let dlg = centered_rect(width, height, area);
-    frame.render_widget(Clear, dlg);
-
-    let block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("dialog.format")),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(dlg);
-    frame.render_widget(block, dlg);
-
-    // Split into search field, table, and hint.
-    let layout = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(1),
+    let inner = dialog_frame(frame, area, width, 5, &title, Color::Yellow);
+    let parts = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
         Constraint::Length(1),
     ])
     .split(inner);
-    let search_area = layout[0];
-    let list_area = layout[1];
-    let hint_area = layout[2];
 
-    // Query input field (like in search panel: Cyan border + title).
-    let search_block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("search.title")),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Cyan));
-    let search_inner = search_block.inner(search_area);
-    frame.render_widget(search_block, search_area);
-
-    let max_w = search_inner.width.saturating_sub(2) as usize;
-    let shown: String = query.chars().take(max_w).collect();
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(spans_with_placeholders(
-        &shown,
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
-    frame.render_widget(Paragraph::new(Line::from(spans)), search_inner);
-
-    // Formats table: one column with short name.
-    let rows: Vec<Row> = filtered
-        .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            let is_selected = i == app.format_idx.min(filtered.len().saturating_sub(1));
-            let style = if is_selected {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            Row::new([Cell::new(f.short_name()).style(style)])
-        })
-        .collect();
-    let widths = [Constraint::Min(0)];
-    let table = Table::new(rows, widths)
-        .row_highlight_style(Style::default().bg(Color::DarkGray))
-        .highlight_symbol("\u{2502} ");
-    let mut state = TableState::default();
-    if !filtered.is_empty() {
-        state.select(Some(app.format_idx.min(filtered.len().saturating_sub(1))));
-    }
-    frame.render_stateful_widget(table, list_area, &mut state);
-
-    render_hint_at(
-        frame,
-        hint_area,
-        &format!(
-            "{} {}  \u{00b7}  {} {}",
-            bindings::hint(Action::Apply),
-            t!("action.apply"),
-            bindings::hint(Action::Cancel),
-            t!("action.cancel")
-        ),
-    );
+    let mut input = app.input.clone();
+    input.focused = true;
+    Input::new(&input)
+        .with_border(false)
+        .render_stateful(frame, parts[0]);
+    render_hint_at(frame, parts[2], &apply_cancel_hint());
 }
 
 fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
@@ -866,71 +659,32 @@ fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
         ConfirmKind::DeleteKey(key) => (
             t!("dialog.delete_key").to_string(),
             t!("dialog.delete_key_q", key = key).to_string(),
-            format!(
-                "{} {}  ·  {} {}",
-                bindings::hint(Action::Yes),
-                t!("action.yes"),
-                bindings::hint(Action::No),
-                t!("action.no")
-            ),
+            yes_no_hint(),
         ),
         ConfirmKind::DeleteLang(lang) => (
             t!("dialog.delete_lang").to_string(),
             t!("dialog.delete_lang_q", lang = lang).to_string(),
-            format!(
-                "{} {}  ·  {} {}",
-                bindings::hint(Action::Yes),
-                t!("action.yes"),
-                bindings::hint(Action::No),
-                t!("action.no")
-            ),
+            yes_no_hint(),
         ),
         ConfirmKind::DeleteGroup(path) => (
             t!("dialog.delete_group").to_string(),
             t!("dialog.delete_group_q", path = path).to_string(),
-            format!(
-                "{} {}  ·  {} {}",
-                bindings::hint(Action::Yes),
-                t!("action.yes"),
-                bindings::hint(Action::No),
-                t!("action.no")
-            ),
+            yes_no_hint(),
         ),
         ConfirmKind::Quit => (
             t!("dialog.quit").to_string(),
-            t!("dialog.quit_q").to_string(),
-            format!(
-                "{} {}  ·  {} {}",
-                bindings::hint(Action::Yes),
-                t!("action.yes"),
-                bindings::hint(Action::No),
-                t!("action.no")
-            ),
+            t!("confirm.unsaved").to_string(),
+            unsaved_hint(),
         ),
         ConfirmKind::NewEditor => (
             t!("dialog.new_editor").to_string(),
-            t!("dialog.new_editor_q").to_string(),
-            format!(
-                "{} {}  ·  {} {}  ·  {} {}",
-                bindings::hint(Action::Yes),
-                t!("action.save_open"),
-                bindings::hint(Action::No),
-                t!("action.dont_save_open"),
-                bindings::hint(Action::Cancel),
-                t!("action.cancel")
-            ),
+            t!("confirm.unsaved").to_string(),
+            unsaved_hint(),
         ),
     };
 
     let width = 60.min(area.width.saturating_sub(4)).max(30);
-    let dlg = centered_rect(width, 5, area);
-    frame.render_widget(Clear, dlg);
-
-    let block = Block::bordered()
-        .title(format!(" {title} "))
-        .border_style(Style::default().fg(Color::Red));
-    let inner = block.inner(dlg);
-    frame.render_widget(block, dlg);
+    let inner = dialog_frame(frame, area, width, 5, &title, Color::Red);
 
     frame.render_widget(
         Paragraph::new(format!(" {question}")).wrap(Wrap { trim: false }),
@@ -948,114 +702,43 @@ fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
     );
 }
 
-/// Interface language selection menu with search.
-fn draw_select_lang(frame: &mut Frame, app: &App, area: Rect) {
-    let width = 40.min(area.width.saturating_sub(4)).max(24);
-    let height = (app.ui_locales.len() as u16 + 6)
-        .min(area.height.saturating_sub(2))
-        .max(10);
-    let dlg = centered_rect(width, height, area);
-    frame.render_widget(Clear, dlg);
+fn yes_no_hint() -> String {
+    format!(
+        "{} {}  ·  {} {}",
+        bindings::hint(Action::Yes),
+        i18n::action_label(Action::Yes),
+        bindings::hint(Action::No),
+        i18n::action_label(Action::No),
+    )
+}
 
-    let block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("action.lang")),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Yellow));
-    let inner = block.inner(dlg);
-    frame.render_widget(block, dlg);
-
-    // Search field at the beginning of the menu.
-    let sl_areas = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .split(inner);
-    let search_area = sl_areas[0];
-    let list_area = sl_areas[1];
-
-    // Filter languages by query.
-    let (selected, query) = match app.mode {
-        Mode::SelectLang {
-            selected,
-            ref query,
-        } => (selected, query.clone()),
-        _ => (0, String::new()),
-    };
-    let filtered: Vec<&String> = app
-        .ui_locales
-        .iter()
-        .filter(|lang| lang.to_lowercase().contains(&query.to_lowercase()))
-        .collect();
-
-    // Draw query input field (like in search panel: border and title).
-    let search_block = Block::bordered()
-        .title(Span::styled(
-            format!(" {} ", t!("search.title")),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .border_style(Style::default().fg(Color::Cyan));
-    let search_inner = search_block.inner(search_area);
-    frame.render_widget(search_block, search_area);
-
-    let max_w = search_inner.width.saturating_sub(2) as usize;
-    let shown: String = query.chars().take(max_w).collect();
-    let mut spans = vec![Span::raw(" ")];
-    spans.extend(spans_with_placeholders(
-        &shown,
-        Style::default().add_modifier(Modifier::BOLD),
-    ));
-    spans.push(Span::raw(" "));
-    frame.render_widget(Paragraph::new(Line::from(spans)), search_inner);
-
-    // Draw filtered language list.
-    let items: Vec<ListItem> = filtered
-        .iter()
-        .enumerate()
-        .map(|(i, lang)| {
-            let is_selected = i == selected;
-            let style = if is_selected {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            ListItem::new(Line::from(Span::styled((*lang).clone(), style)))
-        })
-        .collect();
-    let list = List::new(items)
-        .highlight_style(Style::default().bg(Color::DarkGray))
-        .highlight_symbol("▌ ");
-    let mut state = ListState::default();
-    if !filtered.is_empty() {
-        state.select(Some(selected.min(filtered.len().saturating_sub(1))));
-    }
-    frame.render_stateful_widget(list, list_area, &mut state);
-    let hint = format!(
-        "{} {} · {} {}",
+/// Save / don't save / cancel for the unsaved-changes dialog.
+fn unsaved_hint() -> String {
+    format!(
+        "{}/{} {}  ·  {} {}  ·  {} {}",
+        bindings::hint(Action::Yes),
         bindings::hint(Action::Apply),
-        t!("action.apply"),
+        t!("confirm.save"),
+        bindings::hint(Action::No),
+        t!("confirm.dont_save"),
         bindings::hint(Action::Cancel),
-        t!("action.cancel")
-    );
-    render_hint_at(frame, sl_areas[2], &hint);
+        t!("confirm.cancel"),
+    )
 }
 
 fn render_hint(frame: &mut Frame, area: Rect, text: &str) {
     let inner = Block::bordered().inner(area);
+    render_centered_hint(frame, inner, text);
+}
+
+/// Centers a hint vertically and horizontally in a content area.
+fn render_centered_hint(frame: &mut Frame, area: Rect, text: &str) {
     let rows = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Fill(1),
     ])
-    .split(inner);
+    .split(area);
     render_hint_at(frame, rows[1], text);
 }
 
@@ -1066,6 +749,30 @@ fn render_hint_at(frame: &mut Frame, area: Rect, text: &str) {
             .style(Style::default().fg(Color::DarkGray)),
         area,
     );
+}
+
+/// Draws a centered dialog frame and returns its inner area.
+fn dialog_frame(
+    frame: &mut Frame,
+    area: Rect,
+    width: u16,
+    height: u16,
+    title: &str,
+    title_color: Color,
+) -> Rect {
+    let rect = centered_rect(width, height, area);
+    frame.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .border_style(Style::default().fg(title_color));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    inner
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -1087,8 +794,7 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{App, PanelOrder};
-    use crate::store::Format;
+    use crate::tree::SortField;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -1098,19 +804,13 @@ mod tests {
         let langs = vec!["en".to_string(), "ru".to_string()];
         let mut app = App::new(Some(dir), &langs.clone(), langs, locale.to_string());
         app.order = order;
-        app.store.add_lang("en");
-        app.store.add_lang("ru");
         app.store.add_key("settings.menu.title");
         app.store.add_key("settings.menu.appearance.theme");
         app.store.add_key("about");
         app.store.add_key("advanced");
-        app.rebuild_tree();
         app.store
             .set_translation("settings.menu.title", "ru", "Заголовок");
-        app.store
-            .set_translation("settings.menu.appearance.theme", "ru", "");
-        app.store.set_translation("about", "ru", "");
-        app.store.set_translation("advanced", "ru", "");
+        app.rebuild_tree();
         app
     }
 
@@ -1159,64 +859,6 @@ mod tests {
     }
 
     #[test]
-    fn untranslated_keys_are_yellow_and_groups_follow_their_keys() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let mut app = sample("en", PanelOrder::LanguagesFirst);
-        // Less than half of the keys are translated into Russian.
-        app.lang_idx = 1;
-        app.rebuild_tree();
-
-        // Remove English translation from "settings.menu.title" — only Russian will remain.
-        app.store
-            .trs
-            .get_mut("settings.menu.title")
-            .map(|trs| trs.remove("en"));
-        // Remove all translations from "about" — key has no translations in any language.
-        app.store.trs.get_mut("about").map(|trs| trs.clear());
-
-        // Yellow key: translation is not in all languages.
-        let yellow_row = app
-            .tree
-            .rows
-            .iter()
-            .find(|row| row.leaf && row.path == "settings.menu.title")
-            .expect("key settings.menu.title exists");
-        assert_eq!(
-            app.key_state_all_langs(&yellow_row.path),
-            TranslationState::Partial
-        );
-
-        // Red key: no translations in any language.
-        let red_row = app
-            .tree
-            .rows
-            .iter()
-            .find(|row| row.leaf && row.path == "about")
-            .expect("key about exists");
-        assert_eq!(
-            app.key_state_all_langs(&red_row.path),
-            TranslationState::Missing
-        );
-
-        // Group is yellow if it has a yellow key.
-        assert_eq!(
-            app.group_state_all_langs("settings"),
-            TranslationState::Partial
-        );
-    }
-
-    #[test]
-    fn language_state_is_partial_when_some_keys_are_missing() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.store.set_translation("about", "ru", "");
-        assert_eq!(app.lang_state("ru"), TranslationState::Partial);
-        assert_eq!(app.lang_state("en"), TranslationState::Complete);
-    }
-
-    #[test]
     fn both_panel_orders_are_rendered() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
@@ -1224,17 +866,127 @@ mod tests {
             let text = render(&sample("en", order));
             assert!(text.contains("Keys"));
             assert!(text.contains("Translations"));
+            assert!(text.contains("Languages"));
+            assert!(
+                !text.contains("Languages —"),
+                "no language count in the title"
+            );
         }
-        // In the second mode there is a separate languages panel.
-        let text = render(&sample("en", PanelOrder::KeysFirst));
-        assert!(text.contains("Languages —"));
+    }
+
+    #[test]
+    fn sort_panel_lists_every_field() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.focus = Panel::Keys;
+        app.mode = Mode::SortPanel {
+            field: SortField::Name,
+        };
+        let text = render(&app);
+        assert!(text.contains("Sort panel"));
+        assert!(text.contains("Name"));
+        assert!(text.contains("Length"));
+        assert!(text.contains("Translation"));
+        assert!(text.contains("[+] Name"), "enabled rule is marked with +");
+        assert!(
+            text.contains("[ ] Length"),
+            "disabled rule is an empty checkbox"
+        );
+        assert!(text.contains("Enter edit  ·  Esc close"));
+        assert_no_raw_keys(&text);
+    }
+
+    #[test]
+    fn language_picker_uses_edit_close_hint() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.mode = Mode::SelectLang(Picker::new(app.ui_locales.len(), 0));
+
+        let text = render(&app);
+        assert!(text.contains("Enter edit  ·  Esc close"));
+        assert_no_raw_keys(&text);
+    }
+
+    #[test]
+    fn unsaved_dialog_offers_save_discard_cancel() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.mode = Mode::Confirm(ConfirmKind::Quit);
+
+        let text = render(&app);
+        assert!(text.contains("There are unsaved changes."));
+        assert!(text.contains("Save"));
+        assert!(text.contains("Don't save"));
+        assert!(text.contains("Cancel"));
+    }
+
+    #[test]
+    fn search_fields_are_shown_on_every_panel() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.focus = Panel::Keys;
+        app.search = Some(crate::app::Search::new(Panel::Keys));
+        if let Some(search) = app.search.as_mut() {
+            search.query_mut(Panel::Keys).insert_str("menu");
+        }
+        app.mode = Mode::Search;
+        app.rebuild_tree();
+
+        let text = render(&app);
+        assert_eq!(text.matches("Search").count(), 3, "one field per panel");
+        assert!(text.contains("menu"));
+        assert!(!text.contains("about"), "keys are filtered");
+    }
+
+    #[test]
+    fn format_picker_lists_formats() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.mode = Mode::Format(Picker::new(Format::matching("").len(), 0));
+
+        let text = render(&app);
+        assert!(text.contains("Format"));
+        assert!(text.contains("YML v1"));
+        assert!(text.contains("CSV"));
+    }
+
+    #[test]
+    fn untranslated_keys_are_marked_in_every_language() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let app = sample("en", PanelOrder::LanguagesFirst);
+        let about = app
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.leaf && row.path == "about")
+            .expect("key about exists");
+        assert_eq!(
+            app.key_state_all_langs(&about.path),
+            TranslationState::Missing
+        );
+        let translated = app
+            .tree
+            .rows
+            .iter()
+            .find(|row| row.leaf && row.path == "settings.menu.title")
+            .expect("key settings.menu.title exists");
+        assert_eq!(
+            app.key_state_all_langs(&translated.path),
+            TranslationState::Partial
+        );
     }
 
     /// Unreplaced rust-i18n key is returned as is: `panel.keys`.
     fn assert_no_raw_keys(text: &str) {
         for prefix in [
-            "panel.", "hint.", "table.", "value.", "action.", "dialog.", "error.", "msg.", "sort.",
-            "format.", "search.",
+            "panel.", "hint.", "value.", "action.", "dialog.", "error.", "msg.", "sort.", "open.",
+            "search.",
         ] {
             assert!(
                 !text.contains(prefix),
@@ -1243,18 +995,14 @@ mod tests {
         }
     }
 
-    /// Print layout to terminal: `cargo test dump_layout -- --ignored --nocapture`.
+    /// Print layout: `cargo test dump_layout -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn dump_layout() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("ru");
         for order in [PanelOrder::LanguagesFirst, PanelOrder::KeysFirst] {
-            let mut app = sample("ru", order);
-            app.store
-                .set_translation("languageDisplayName", "en", "English");
-            app.store
-                .set_translation("languageDisplayName", "ru", "Русский");
+            let app = sample("ru", order);
             let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
             terminal.draw(|frame| draw(frame, &app)).unwrap();
             let buffer = terminal.backend().buffer().clone();
@@ -1268,18 +1016,11 @@ mod tests {
             println!();
         }
 
-        // Search and save dialog.
         let mut app = sample("ru", PanelOrder::LanguagesFirst);
-        app.focus = Panel::Keys;
-        app.search = Some(crate::app::Search {
-            scope: crate::app::SearchScope::Focused,
-            panel: Panel::Keys,
-            queries: std::collections::HashMap::from([(Panel::Keys, "menu".to_string())]),
-            cursors: std::collections::HashMap::from([(Panel::Keys, 0)]),
-            fixed: false,
-        });
-        app.rebuild_tree();
-        let mut terminal = Terminal::new(TestBackend::new(110, 12)).unwrap();
+        app.mode = Mode::SortPanel {
+            field: SortField::Translation,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         for y in 0..buffer.area.height {
@@ -1291,14 +1032,29 @@ mod tests {
         }
         println!();
 
-        // Format selection window.
         let mut app = sample("ru", PanelOrder::LanguagesFirst);
-        app.mode = Mode::Format {
-            format: Format::YmlV1,
-            query: String::new(),
-        };
-        app.format_idx = 1;
-        let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+        app.focus = Panel::Keys;
+        app.search = Some(crate::app::Search::new(Panel::Keys));
+        if let Some(search) = app.search.as_mut() {
+            search.query_mut(Panel::Keys).insert_str("menu");
+        }
+        app.mode = Mode::Search;
+        app.rebuild_tree();
+        let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..buffer.area.height {
+            let mut line = String::new();
+            for x in 0..buffer.area.width {
+                line.push_str(buffer[(x, y)].symbol());
+            }
+            println!("{line}");
+        }
+        println!();
+
+        let mut app = sample("ru", PanelOrder::LanguagesFirst);
+        app.mode = Mode::Confirm(ConfirmKind::Quit);
+        let mut terminal = Terminal::new(TestBackend::new(110, 14)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         for y in 0..buffer.area.height {

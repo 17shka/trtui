@@ -6,50 +6,47 @@ hint:
   no_keys: Ключей пока нет — добавьте первый
   no_langs: Языков пока нет — добавьте первый
   select_key: Выберите ключ
-table:
-  lang: Язык
-  key: Ключ
-  translation: Перевод
-  value: Значение
 value:
   empty: —
-  none: (пусто)
 sort:
-  enabled: Включено
-  type:
-    by_name: По имени
-    by_length: По длине
-  inverse: (обр.)
-  missing_first: Без перевода первыми
+  field:
+    name: Имя
+    length: Длина
+    translation: Перевод
 action:
   panel: панель
   select: выбор
+  page: страница
   add: добавить
   delete: удалить
   rename: переименовать
   edit: править
-  collapse: свернуть группы
-  order: порядок панелей
-  duplicate: копия каталога
-  sort_panel: Панель сортировки
+  collapse: свернуть группу
+  collapse_all: свернуть группы
+  panel_order: порядок панелей
+  sort_panel: панель сортировки
   search: поиск
-  search_all: поиск везде
   save: сохранить
   open: открыть
   quit: выход
   apply: применить
   cancel: отмена
-  yes: да
-  no: нет
-  lang: язык
-  new: новый редактор
-  save_open: Сохранить и открыть
-  dont_save_open: Не сохранять и открыть
+  close: закрыть
+  "yes": да
+  "no": нет
+  language: язык
+  new_editor: новый редактор
+  priority_up: выше
+  priority_down: ниже
+confirm:
+  unsaved: Есть несохранённые изменения.
+  save: Сохранить
+  dont_save: Не сохранять
+  cancel: Отмена
 dialog:
   new_key: Новый ключ
-  rename_key: 'Переименовать ключ: %{key}'
   new_lang: Новый язык
-  rename_lang: 'Переименовать язык: %{lang}'
+  rename: "Переименовать: %{name}"
   edit_translation: Перевод [%{lang}] · %{key}
   delete_key: Удалить ключ
   delete_key_q: Удалить ключ «%{key}»?
@@ -58,49 +55,27 @@ dialog:
   delete_group: Удалить группу
   delete_group_q: Удалить группу «%{path}» и все её ключи?
   quit: Выход
-  quit_q: Есть несохранённые изменения. Сохранить и выйти?
   new_editor: Новый редактор
-  new_editor_q: Есть несохранённые изменения. Сохранить и открыть новый редактор?
   save_as: Сохранить как
   open: Открыть локализацию
   open_folder: Открыть папку локализации
   filter_locale: Файлы локализации
   filter_all: Все файлы
-  path: Путь
   format: Формат
+  sort_panel: Панель сортировки
+  language: Язык
+  open_choice: Открыть
 search:
   title: Поиск
-  panel: Поиск в панели
-  all: Поиск везде
-  hint: Enter — оставить · Esc — снять
 error:
-  read: 'Не удалось прочитать %{path}: %{error}'
-  write: 'Не удалось записать %{path}: %{error}'
-  remove: 'Не удалось удалить %{path}: %{error}'
-  create_dir: 'Не удалось создать каталог %{path}: %{error}'
-  parse: 'Не удалось разобрать %{path}: %{error}'
-  not_mapping: '%{path}: ожидалось отображение'
-  no_target: Файл не выбран — используйте «сохранить как»
+  io: "Не удалось получить доступ к %{path}: %{error}"
+  parse: "Не удалось разобрать %{path}: %{error}"
+  not_mapping: "%{path}: ожидалось отображение"
+  no_target: Файл не выбран — используйте «Сохранить как»
 msg:
-  file_missing: '%{path} не существует — будет создан новый файл'
-  opened: Открыт %{path}
   empty_input: Пустой ввод
-  key_added: 'Ключ добавлен: %{key}'
-  key_exists: 'Ключ уже есть: %{key}'
-  key_renamed: Переименовано %{old} → %{new}
+  exists: "Уже есть: %{name}"
   lang_invalid: Некорректный код языка
-  lang_added: 'Язык добавлен: %{lang}'
-  lang_exists: 'Язык уже есть: %{lang}'
-  lang_renamed: Переименовано %{old} → %{new}
-  renamed: Переименовано %{old} → %{new}
-  lang_switched: 'Язык интерфейса: %{lang}'
-  translation_set: '[%{lang}] %{key} = %{value}'
-  key_deleted: 'Ключ удалён: %{key}'
-  lang_deleted: 'Язык удалён: %{lang}'
-  group_deleted: 'Группа удалена: %{path}'
-  duplicated: Встроенный каталог скопирован
-  sorted: 'Сортировка: %{sort}'
-  saved: Сохранено в %{path}
 open:
   choice_file: Файл
   choice_folder: Папка

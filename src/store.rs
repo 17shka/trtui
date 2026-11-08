@@ -2,7 +2,30 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_yaml::{Mapping, Number, Value};
+use hashlink::linked_hash_map::LinkedHashMap;
+use strum::VariantArray;
+use yaml_rust2::Yaml;
+
+use crate::yaml;
+
+/// A YAML mapping is a vector of key-value pairs.
+type YamlMap = LinkedHashMap<Yaml, Yaml>;
+
+fn yaml_map_get<'a>(map: &'a YamlMap, key: &Yaml) -> Option<&'a Yaml> {
+    map.get(key)
+}
+
+fn yaml_map_get_mut<'a>(map: &'a mut YamlMap, key: &Yaml) -> Option<&'a mut Yaml> {
+    map.get_mut(key)
+}
+
+fn yaml_map_insert(map: &mut YamlMap, key: Yaml, value: Yaml) {
+    map.insert(key, value);
+}
+
+fn yaml_map_remove(map: &mut YamlMap, key: &Yaml) {
+    map.remove(key);
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -39,12 +62,12 @@ pub enum StoreError {
 }
 
 /// Localization file format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
 pub enum Format {
     /// Directory with per-language file: `en.yml`, `ru.yml` — default rust-i18n format.
-    YmlV1,
+    YamlV1,
     /// Single YAML file with all languages (`_version: 2`).
-    YmlV2,
+    YamlV2,
     /// Directory with per-language file: `en.toml`, `ru.toml`.
     TomlV1,
     /// Single TOML file with all languages (`_version: 2`).
@@ -54,46 +77,34 @@ pub enum Format {
     /// Single JSON file with all languages (`_version: 2`).
     JsonV2,
     /// Directory with per-language file: `en.ftl`, `ru.ftl` — Fluent format.
-    FtlV1,
+    Fluent,
     /// Single CSV file with all languages (key, lang1, lang2, …).
-    CsvV1,
+    Csv,
 }
 
 impl Format {
-    /// All formats — in dialog display order.
-    pub const ALL: &'static [Format] = &[
-        Format::YmlV1,
-        Format::YmlV2,
-        Format::TomlV1,
-        Format::TomlV2,
-        Format::JsonV1,
-        Format::JsonV2,
-        Format::FtlV1,
-        Format::CsvV1,
-    ];
-
     /// File extension for the format.
     pub fn extension(self) -> &'static str {
         match self {
-            Format::YmlV1 | Format::YmlV2 => "yml",
+            Format::YamlV1 | Format::YamlV2 => "yml",
             Format::TomlV1 | Format::TomlV2 => "toml",
             Format::JsonV1 | Format::JsonV2 => "json",
-            Format::FtlV1 => "ftl",
-            Format::CsvV1 => "csv",
+            Format::Fluent => "ftl",
+            Format::Csv => "csv",
         }
     }
 
     /// Short name for display in the first column of the formats table.
     pub fn short_name(self) -> &'static str {
         match self {
-            Format::YmlV1 => "YML v1",
-            Format::YmlV2 => "YML v2",
+            Format::YamlV1 => "YML v1",
+            Format::YamlV2 => "YML v2",
             Format::TomlV1 => "TOML v1",
             Format::TomlV2 => "TOML v2",
             Format::JsonV1 => "JSON v1",
             Format::JsonV2 => "JSON v2",
-            Format::FtlV1 => "Fluent .ftl",
-            Format::CsvV1 => "CSV",
+            Format::Fluent => "FLUENT",
+            Format::Csv => "CSV",
         }
     }
 
@@ -101,8 +112,18 @@ impl Format {
     pub fn is_combined(self) -> bool {
         matches!(
             self,
-            Format::YmlV2 | Format::TomlV2 | Format::JsonV2 | Format::CsvV1
+            Format::YamlV2 | Format::TomlV2 | Format::JsonV2 | Format::Csv
         )
+    }
+
+    /// Formats whose short name contains the query (case-insensitive).
+    pub fn matching(query: &str) -> Vec<Format> {
+        let query = query.to_lowercase();
+        Format::VARIANTS
+            .iter()
+            .copied()
+            .filter(|format| format.short_name().to_lowercase().contains(&query))
+            .collect()
     }
 
     /// Format from path extension and presence of `_version`.
@@ -117,10 +138,10 @@ impl Format {
             ("toml", true) => Format::TomlV2,
             ("json", false) => Format::JsonV1,
             ("json", true) => Format::JsonV2,
-            ("ftl", _) => Format::FtlV1,
-            ("csv", _) => Format::CsvV1,
-            (_, true) => Format::YmlV2,
-            (_, false) => Format::YmlV1,
+            ("ftl", _) => Format::Fluent,
+            ("csv", _) => Format::Csv,
+            (_, true) => Format::YamlV2,
+            (_, false) => Format::YamlV1,
         }
     }
 }
@@ -152,7 +173,7 @@ pub struct Store {
     /// key -> (language -> translation)
     pub trs: BTreeMap<String, BTreeMap<String, String>>,
     /// Original YAML tree for each language. Survives saving: nesting and key order in other files are not broken.
-    trees: BTreeMap<String, Mapping>,
+    trees: BTreeMap<String, Yaml>,
     /// Files data was loaded from. When saving, language files that no longer exist (deleted or renamed) are removed.
     loaded: Vec<PathBuf>,
     /// Catalog created from scratch: keys and languages are written in sorted order.
@@ -175,7 +196,7 @@ impl Store {
     pub fn untitled(langs: &[String]) -> Store {
         Store {
             target: None,
-            format: Format::YmlV1,
+            format: Format::YamlV1,
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
@@ -196,7 +217,7 @@ impl Store {
             } else {
                 Target::Dir(path)
             }),
-            format: Format::YmlV1,
+            format: Format::YamlV1,
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
@@ -209,6 +230,11 @@ impl Store {
     /// Path to directory or file with translations.
     pub fn path(&self) -> Option<&Path> {
         self.target.as_ref().map(|target| target.path())
+    }
+
+    /// There is something to save: at least one key and one language.
+    pub fn has_content(&self) -> bool {
+        !self.keys.is_empty() && !self.langs.is_empty()
     }
 
     fn load_dir(dir: PathBuf, default_langs: &[String]) -> Result<Store, StoreError> {
@@ -230,6 +256,12 @@ impl Store {
             })?;
             let _ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             if text.trim().is_empty() {
+                // An empty language file still names a language of the catalog.
+                let lang = file_lang(&path);
+                if !store.langs.iter().any(|l| l == &lang) {
+                    store.langs.push(lang);
+                }
+                store.loaded.push(path);
                 continue;
             }
             let mapping = parse_value(&path, &text)?;
@@ -238,7 +270,9 @@ impl Store {
                 merge_combined(&mut store, &mapping);
             } else {
                 let lang = file_lang(&path);
-                merge_per_locale(&mut store, &lang, &mapping);
+                if let Yaml::Hash(mapping) = &mapping {
+                    merge_per_locale(&mut store, &lang, mapping);
+                }
             }
             store.loaded.push(path);
         }
@@ -247,7 +281,7 @@ impl Store {
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
         }
-        store.format = Format::YmlV1;
+        store.format = Format::YamlV1;
         Ok(store)
     }
 
@@ -268,7 +302,9 @@ impl Store {
         } else {
             // Single file without _version — single-language file (en.yml).
             let lang = file_lang(&path);
-            merge_per_locale(&mut store, &lang, &mapping);
+            if let Yaml::Hash(mapping) = &mapping {
+                merge_per_locale(&mut store, &lang, mapping);
+            }
         }
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
@@ -297,25 +333,21 @@ impl Store {
         };
         match target {
             Target::File(path) => {
-                let mut root = Mapping::new();
-                root.insert(Value::from("_version"), Value::Number(Number::from(2)));
+                let mut root = LinkedHashMap::new();
+                root.insert(Yaml::String("_version".to_string()), Yaml::Integer(2));
                 for lang in &self.langs {
-                    root.insert(
-                        Value::from(lang.as_str()),
-                        Value::from(self.lang_tree(lang)),
-                    );
+                    root.insert(Yaml::String(lang.clone()), self.lang_tree(lang));
                 }
-                write_value(path, &Value::Mapping(root), self.format)
+                write_value(path, &Yaml::Hash(root), self.format)
             }
             Target::Dir(dir) => {
                 fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
                     path: dir.clone(),
                     source,
                 })?;
-                let ext = self.format.extension();
                 for lang in &self.langs {
-                    let path = dir.join(format!("{lang}.{ext}"));
-                    write_value(&path, &Value::Mapping(self.lang_tree(lang)), self.format)?;
+                    let path = dir.join(format!("{lang}.{}", self.lang_extension(lang)));
+                    write_value(&path, &self.lang_tree(lang), self.format)?;
                 }
                 // Language files that no longer exist are removed.
                 for path in &self.loaded {
@@ -335,31 +367,53 @@ impl Store {
         }
     }
 
+    /// Extension of a language file: the one already on disk, otherwise the format default.
+    /// Keeps `en.yaml` catalogs from growing an extra `en.yml` file.
+    fn lang_extension(&self, lang: &str) -> &str {
+        self.loaded
+            .iter()
+            .find(|path| file_lang(path) == lang)
+            .and_then(|path| path.extension())
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_else(|| self.format.extension())
+    }
+
     /// Language tree: original file structure with current translations.
-    fn lang_tree(&self, lang: &str) -> Mapping {
-        let mut tree = self.trees.get(lang).cloned().unwrap_or_default();
+    fn lang_tree(&self, lang: &str) -> Yaml {
+        let mut tree = self
+            .trees
+            .get(lang)
+            .cloned()
+            .unwrap_or(Yaml::Hash(LinkedHashMap::new()));
+        let Yaml::Hash(tree_map) = &mut tree else {
+            return tree;
+        };
 
         // Remove leaves no longer in the model.
         let mut leaves = Vec::new();
-        collect_strings(&tree, "", &mut leaves);
+        collect_strings(tree_map, "", &mut leaves);
         for (path, _) in leaves {
             if !self.keys.iter().any(|k| k == &path) {
-                remove_path(&mut tree, &path);
+                remove_path(tree_map, &path);
             }
         }
 
         // Write translations to their places.
         for key in &self.keys {
             match self.trs.get(key).and_then(|trs| trs.get(lang)) {
-                Some(text) => set_path(&mut tree, key, text),
-                None => remove_path(&mut tree, key),
+                Some(text) => set_path(tree_map, key, text),
+                None => remove_path(tree_map, key),
             }
         }
         tree
     }
 
     pub fn translation(&self, key: &str, lang: &str) -> Option<&str> {
-        self.trs.get(key)?.get(lang).map(|s| s.as_str())
+        self.trs
+            .get(key)?
+            .get(lang)
+            .map(String::as_str)
+            .filter(|text| !text.is_empty())
     }
 
     /// How many keys are translated into this language.
@@ -407,14 +461,7 @@ impl Store {
             self.keys[pos] = new.to_string();
         }
         let old_trs = self.trs.remove(old).unwrap_or_default();
-        let entry = self.trs.entry(new.to_string()).or_default();
-        for (lang, text) in old_trs {
-            entry.insert(lang, text);
-        }
-        for lang in &self.langs {
-            let default = default_translation(new).to_string();
-            entry.entry(lang.clone()).or_insert_with(|| default.clone());
-        }
+        self.trs.insert(new.to_string(), old_trs);
     }
 
     pub fn remove_key(&mut self, key: &str) {
@@ -474,16 +521,11 @@ impl Store {
             // Translation for a non-existent key also adds the key itself.
             self.add_key(key);
         }
-        if value.is_empty() {
-            if let Some(t) = self.trs.get_mut(key) {
-                t.remove(lang);
-            }
-        } else {
-            self.trs
-                .entry(key.to_string())
-                .or_default()
-                .insert(lang.to_string(), value.to_string());
-        }
+        // An empty value keeps the key in the language file but counts as missing.
+        self.trs
+            .entry(key.to_string())
+            .or_default()
+            .insert(lang.to_string(), value.to_string());
     }
 }
 /// Extracts comments from localization file text.
@@ -491,8 +533,8 @@ impl Store {
 /// Comment symbol for the file format.
 /// Supports `#` (YAML/TOML/FTL), `//` (JSON) and block `/* */` (JSON/FTL).
 /// Reads localization file into YAML tree.
-fn parse_value(path: &Path, text: &str) -> Result<Mapping, StoreError> {
-    let value: Value = match path.extension().and_then(|e| e.to_str()) {
+fn parse_value(path: &Path, text: &str) -> Result<Yaml, StoreError> {
+    let value = match path.extension().and_then(|e| e.to_str()) {
         Some("json") => serde_json::from_str::<serde_json::Value>(text)
             .map(|value| json_to_yaml(&value))
             .map_err(|e| StoreError::Parse {
@@ -507,13 +549,25 @@ fn parse_value(path: &Path, text: &str) -> Result<Mapping, StoreError> {
             })?,
         Some("ftl") => parse_ftl(text)?,
         Some("csv") => parse_csv(text)?,
-        _ => serde_yaml::from_str(text).map_err(|e| StoreError::Parse {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        })?,
+        _ => {
+            let docs =
+                yaml_rust2::YamlLoader::load_from_str(text).map_err(|e| StoreError::Parse {
+                    path: path.to_path_buf(),
+                    reason: e.to_string(),
+                })?;
+            match docs.into_iter().next() {
+                Some(value) => value,
+                None => {
+                    return Err(StoreError::Parse {
+                        path: path.to_path_buf(),
+                        reason: "empty YAML document".to_string(),
+                    });
+                }
+            }
+        }
     };
     match value {
-        Value::Mapping(mapping) => Ok(mapping),
+        Yaml::Hash(_) => Ok(value),
         _ => Err(StoreError::NotAMapping {
             path: path.to_path_buf(),
         }),
@@ -521,7 +575,7 @@ fn parse_value(path: &Path, text: &str) -> Result<Mapping, StoreError> {
 }
 
 /// Writes tree in the required format.
-fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreError> {
+fn write_value(path: &Path, value: &Yaml, format: Format) -> Result<(), StoreError> {
     let text = match format {
         Format::JsonV1 | Format::JsonV2 => {
             let json = yaml_to_json(value);
@@ -538,10 +592,10 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
                 reason: e.to_string(),
             })?
         }
-        Format::FtlV1 => {
+        Format::Fluent => {
             // value — Mapping {key: translation} for one language.
             match value {
-                Value::Mapping(map) => {
+                Yaml::Hash(map) => {
                     let mut flat = Vec::new();
                     collect_strings(map, "", &mut flat);
                     flat.iter()
@@ -552,13 +606,13 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
                 _ => String::new(),
             }
         }
-        Format::CsvV1 => {
+        Format::Csv => {
             // value — Mapping {language: {key: translation}} for all languages.
             write_csv(value)
         }
-        _ => serde_yaml::to_string(value).map_err(|e| StoreError::Parse {
+        _ => yaml::to_string(value).map_err(|reason| StoreError::Parse {
             path: path.to_path_buf(),
-            reason: e.to_string(),
+            reason,
         })?,
     };
     fs::write(path, text).map_err(|source| StoreError::Write {
@@ -569,8 +623,8 @@ fn write_value(path: &Path, value: &Value, format: Format) -> Result<(), StoreEr
 
 /// Writes Mapping {language: {key: translation}} to CSV:
 /// first row — key and languages, then a row per key.
-fn write_csv(root: &Value) -> String {
-    let Value::Mapping(langs) = root else {
+fn write_csv(root: &Yaml) -> String {
+    let Yaml::Hash(langs) = root else {
         return String::new();
     };
     let mut lang_names: Vec<String> = Vec::new();
@@ -587,7 +641,7 @@ fn write_csv(root: &Value) -> String {
         if lang == "_version" {
             continue;
         }
-        let Value::Mapping(entries) = lang_value else {
+        let Yaml::Hash(entries) = lang_value else {
             continue;
         };
         let mut flat = Vec::new();
@@ -629,8 +683,8 @@ fn escape_csv(value: String) -> String {
 }
 
 /// Reads Fluent (.ftl) text: lines `key = value`.
-fn parse_ftl(text: &str) -> Result<Value, StoreError> {
-    let mut mapping = Mapping::new();
+fn parse_ftl(text: &str) -> Result<Yaml, StoreError> {
+    let mut mapping = YamlMap::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('/') {
@@ -639,14 +693,14 @@ fn parse_ftl(text: &str) -> Result<Value, StoreError> {
         if let Some(pos) = line.find(" = ") {
             let key = line[..pos].trim().to_string();
             let val = line[pos + 3..].trim().to_string();
-            mapping.insert(Value::from(key), Value::from(val));
+            yaml_map_insert(&mut mapping, Yaml::String(key), Yaml::String(val));
         }
     }
-    Ok(Value::Mapping(mapping))
+    Ok(Yaml::Hash(mapping))
 }
 
 /// Reads CSV: first row — header `key,lang1,lang2,…`.
-fn parse_csv(text: &str) -> Result<Value, StoreError> {
+fn parse_csv(text: &str) -> Result<Yaml, StoreError> {
     let mut lines = text.lines();
     let header = lines.next().unwrap_or("");
     let langs: Vec<String> = header
@@ -655,7 +709,14 @@ fn parse_csv(text: &str) -> Result<Value, StoreError> {
         .map(|s| s.trim().to_string())
         .collect();
 
-    let mut root = Mapping::new();
+    let mut root = YamlMap::new();
+    for lang in &langs {
+        yaml_map_insert(
+            &mut root,
+            Yaml::String(lang.clone()),
+            Yaml::Hash(LinkedHashMap::new()),
+        );
+    }
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -669,38 +730,32 @@ fn parse_csv(text: &str) -> Result<Value, StoreError> {
         let values: Vec<&str> = rest.split(',').collect();
         for (i, lang) in langs.iter().enumerate() {
             let val = values.get(i).copied().unwrap_or("").trim();
-            let lang_map = root
-                .entry(Value::from(lang.as_str()))
-                .or_insert_with(|| Value::Mapping(Mapping::new()));
-            if let Value::Mapping(map) = lang_map {
-                map.insert(Value::from(key), Value::from(val.to_string()));
+            let lang_key = Yaml::String(lang.clone());
+            if let Some(Yaml::Hash(lang_map)) = yaml_map_get_mut(&mut root, &lang_key) {
+                yaml_map_insert(
+                    lang_map,
+                    Yaml::String(key.to_string()),
+                    Yaml::String(val.to_string()),
+                );
             }
         }
     }
-    Ok(Value::Mapping(root))
+    Ok(Yaml::Hash(root))
 }
 
 /// YAML tree -> JSON.
-fn yaml_to_json(value: &Value) -> serde_json::Value {
+fn yaml_to_json(value: &Yaml) -> serde_json::Value {
     match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                serde_json::Value::Number(i.into())
-            } else if let Some(f) = n.as_f64() {
-                serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        Value::String(s) => serde_json::Value::String(s.clone()),
-        Value::Sequence(items) => {
-            serde_json::Value::Array(items.iter().map(yaml_to_json).collect())
-        }
-        Value::Mapping(map) => serde_json::Value::Object(
+        Yaml::Null => serde_json::Value::Null,
+        Yaml::Boolean(b) => serde_json::Value::Bool(*b),
+        Yaml::Integer(i) => serde_json::Value::Number((*i).into()),
+        Yaml::Real(s) => serde_json::Value::Number(
+            serde_json::Number::from_f64(s.parse::<f64>().unwrap_or(0.0))
+                .unwrap_or(serde_json::Number::from(0)),
+        ),
+        Yaml::String(s) => serde_json::Value::String(s.clone()),
+        Yaml::Array(items) => serde_json::Value::Array(items.iter().map(yaml_to_json).collect()),
+        Yaml::Hash(map) => serde_json::Value::Object(
             map.iter()
                 .filter_map(|(k, v)| {
                     let key = k.as_str()?;
@@ -708,34 +763,32 @@ fn yaml_to_json(value: &Value) -> serde_json::Value {
                 })
                 .collect(),
         ),
-        Value::Tagged(tagged) => yaml_to_json(&tagged.value),
+        Yaml::Alias(_) | Yaml::BadValue => serde_json::Value::Null,
     }
 }
 
 /// JSON -> YAML tree.
-fn json_to_yaml(value: &serde_json::Value) -> Value {
+fn json_to_yaml(value: &serde_json::Value) -> Yaml {
     match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Null => Yaml::Null,
+        serde_json::Value::Bool(b) => Yaml::Boolean(*b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Value::Number(Number::from(i))
+                Yaml::Integer(i)
             } else if let Some(f) = n.as_f64() {
-                Value::Number(Number::from(f))
+                Yaml::Real(f.to_string())
             } else {
-                Value::Null
+                Yaml::Null
             }
         }
-        serde_json::Value::String(s) => Value::String(s.clone()),
-        serde_json::Value::Array(items) => {
-            Value::Sequence(items.iter().map(json_to_yaml).collect())
-        }
+        serde_json::Value::String(s) => Yaml::String(s.clone()),
+        serde_json::Value::Array(items) => Yaml::Array(items.iter().map(json_to_yaml).collect()),
         serde_json::Value::Object(map) => {
-            let mut mapping = Mapping::new();
+            let mut mapping = LinkedHashMap::new();
             for (k, v) in map {
-                mapping.insert(Value::from(k.as_str()), json_to_yaml(v));
+                mapping.insert(Yaml::String(k.clone()), json_to_yaml(v));
             }
-            Value::Mapping(mapping)
+            Yaml::Hash(mapping)
         }
     }
 }
@@ -767,20 +820,20 @@ fn json_to_toml(value: &serde_json::Value) -> toml::Value {
 }
 
 /// TOML -> YAML tree.
-fn toml_to_yaml(value: &toml::Value) -> Value {
+fn toml_to_yaml(value: &toml::Value) -> Yaml {
     match value {
-        toml::Value::String(s) => Value::String(s.clone()),
-        toml::Value::Integer(i) => Value::Number(Number::from(*i)),
-        toml::Value::Float(f) => Value::Number(Number::from(*f)),
-        toml::Value::Boolean(b) => Value::Bool(*b),
-        toml::Value::Datetime(d) => Value::String(d.to_string()),
-        toml::Value::Array(items) => Value::Sequence(items.iter().map(toml_to_yaml).collect()),
+        toml::Value::String(s) => Yaml::String(s.clone()),
+        toml::Value::Integer(i) => Yaml::Integer(*i),
+        toml::Value::Float(f) => Yaml::Real(f.to_string()),
+        toml::Value::Boolean(b) => Yaml::Boolean(*b),
+        toml::Value::Datetime(d) => Yaml::String(d.to_string()),
+        toml::Value::Array(items) => Yaml::Array(items.iter().map(toml_to_yaml).collect()),
         toml::Value::Table(table) => {
-            let mut mapping = Mapping::new();
+            let mut mapping = LinkedHashMap::new();
             for (k, v) in table {
-                mapping.insert(Value::from(k.as_str()), toml_to_yaml(v));
+                mapping.insert(Yaml::String(k.clone()), toml_to_yaml(v));
             }
-            Value::Mapping(mapping)
+            Yaml::Hash(mapping)
         }
     }
 }
@@ -800,19 +853,25 @@ fn file_lang(path: &Path) -> String {
         .to_string()
 }
 
-fn mapping_has_version(mapping: &Mapping) -> bool {
-    mapping.keys().any(|k| k.as_str() == Some("_version"))
+fn mapping_has_version(yaml: &Yaml) -> bool {
+    match yaml {
+        Yaml::Hash(map) => map.iter().any(|(k, _)| k.as_str() == Some("_version")),
+        _ => false,
+    }
 }
 
 /// Merges one language (file `en.yml`) into storage, flattening nesting by dot — like rust-i18n does.
-fn merge_per_locale(store: &mut Store, lang: &str, root: &Mapping) {
+fn merge_per_locale(store: &mut Store, lang: &str, root: &YamlMap) {
     if !store.langs.iter().any(|l| l == lang) {
         store.langs.push(lang.to_string());
     }
     match store.trees.get_mut(lang) {
-        Some(tree) => merge_tree(tree, root),
+        Some(Yaml::Hash(tree_map)) => merge_tree(tree_map, root),
+        Some(_) => {}
         None => {
-            store.trees.insert(lang.to_string(), root.clone());
+            store
+                .trees
+                .insert(lang.to_string(), Yaml::Hash(root.clone()));
         }
     }
     let mut flat = Vec::new();
@@ -832,15 +891,18 @@ fn merge_per_locale(store: &mut Store, lang: &str, root: &Mapping) {
 }
 
 /// Merges combined file (`_version: 2`): top-level keys are languages.
-fn merge_combined(store: &mut Store, root: &Mapping) {
-    for (lang_key, lang_value) in root {
+fn merge_combined(store: &mut Store, root: &Yaml) {
+    let Yaml::Hash(langs) = root else {
+        return;
+    };
+    for (lang_key, lang_value) in langs {
         let Some(lang) = lang_key.as_str() else {
             continue;
         };
         if lang == "_version" {
             continue;
         }
-        let Value::Mapping(entries) = lang_value else {
+        let Yaml::Hash(entries) = lang_value else {
             continue;
         };
         merge_per_locale(store, lang, entries);
@@ -848,7 +910,7 @@ fn merge_combined(store: &mut Store, root: &Mapping) {
 }
 
 /// Leaves with string values: dot-path and text.
-fn collect_strings(mapping: &Mapping, prefix: &str, out: &mut Vec<(String, String)>) {
+fn collect_strings(mapping: &YamlMap, prefix: &str, out: &mut Vec<(String, String)>) {
     for (k, v) in mapping {
         let Some(k) = k.as_str() else { continue };
         let key = if prefix.is_empty() {
@@ -857,78 +919,74 @@ fn collect_strings(mapping: &Mapping, prefix: &str, out: &mut Vec<(String, Strin
             format!("{prefix}.{k}")
         };
         match v {
-            Value::Mapping(nested) => collect_strings(nested, &key, out),
-            Value::String(text) => out.push((key, text.clone())),
+            Yaml::Hash(nested) => collect_strings(nested, &key, out),
+            Yaml::String(text) => out.push((key, text.clone())),
             _ => {}
         }
     }
 }
 
 /// Merges two trees: values of the second tree overwrite values of the first.
-fn merge_tree(dst: &mut Mapping, src: &Mapping) {
+fn merge_tree(dst: &mut YamlMap, src: &YamlMap) {
     for (k, v) in src {
         let both_maps =
-            matches!(dst.get(k), Some(Value::Mapping(_))) && matches!(v, Value::Mapping(_));
+            matches!(yaml_map_get(dst, k), Some(Yaml::Hash(_))) && matches!(v, Yaml::Hash(_));
         if both_maps {
-            if let (Some(Value::Mapping(dst)), Value::Mapping(src)) = (dst.get_mut(k), v) {
-                merge_tree(dst, src);
+            if let (Some(Yaml::Hash(dst_child)), Yaml::Hash(src_child)) =
+                (yaml_map_get_mut(dst, k), v)
+            {
+                merge_tree(dst_child, src_child);
             }
             continue;
         }
-        dst.insert(k.clone(), v.clone());
+        yaml_map_insert(dst, k.clone(), v.clone());
     }
 }
 
 /// Writes value at path `a.b.c`, creating missing nested maps.
-fn set_path(tree: &mut Mapping, path: &str, value: &str) {
+fn set_path(tree: &mut YamlMap, path: &str, value: &str) {
     let parts: Vec<&str> = path.split('.').collect();
     set_parts(tree, &parts, value);
 }
 
-fn set_parts(node: &mut Mapping, parts: &[&str], value: &str) {
+fn set_parts(node: &mut YamlMap, parts: &[&str], value: &str) {
     let key = parts[0];
+    let key_yaml = Yaml::String(key.to_string());
     if parts.len() == 1 {
-        node.insert(Value::from(key), Value::from(value));
+        yaml_map_insert(node, key_yaml, Yaml::String(value.to_string()));
         return;
     }
-    if !matches!(node.get(key), Some(Value::Mapping(_))) {
-        node.insert(Value::from(key), Value::Mapping(Mapping::new()));
+    if !matches!(yaml_map_get(node, &key_yaml), Some(Yaml::Hash(_))) {
+        yaml_map_insert(node, key_yaml.clone(), Yaml::Hash(LinkedHashMap::new()));
     }
-    if let Some(Value::Mapping(child)) = node.get_mut(key) {
+    if let Some(Yaml::Hash(child)) = yaml_map_get_mut(node, &key_yaml) {
         set_parts(child, &parts[1..], value);
     }
 }
 
 /// Removes leaf at path `a.b.c`; empty maps above are removed too.
-fn remove_path(tree: &mut Mapping, path: &str) {
+fn remove_path(tree: &mut YamlMap, path: &str) {
     let parts: Vec<&str> = path.split('.').collect();
     remove_parts(tree, &parts);
 }
 
-fn remove_parts(node: &mut Mapping, parts: &[&str]) {
+fn remove_parts(node: &mut YamlMap, parts: &[&str]) {
     let key = parts[0];
+    let key_yaml = Yaml::String(key.to_string());
     if parts.len() == 1 {
-        if matches!(node.get(key), Some(Value::String(_))) {
-            node.remove(key);
+        if matches!(yaml_map_get(node, &key_yaml), Some(Yaml::String(_))) {
+            yaml_map_remove(node, &key_yaml);
         }
         return;
     }
     let mut empty = false;
-    if let Some(Value::Mapping(child)) = node.get_mut(key) {
+    if let Some(Yaml::Hash(child)) = yaml_map_get_mut(node, &key_yaml) {
         remove_parts(child, &parts[1..]);
         empty = child.is_empty();
     }
     if empty {
-        node.remove(key);
+        yaml_map_remove(node, &key_yaml);
     }
-}
-
-/// Default translation for key: last path segment.
-fn default_translation(key: &str) -> &str {
-    key.rsplit('.')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(key)
 }
 
 /// Key and language order in new catalog: alphabetically, then by length.
@@ -1008,6 +1066,55 @@ mod tests {
         assert!(!dir.join("en.yml").exists());
         assert!(dir.join("en-US.yml").exists());
         assert_eq!(loaded.translation("Hello world", "en-US"), None);
+    }
+
+    #[test]
+    fn language_without_translations_is_saved_as_empty_file() {
+        let dir = temp_dir("trtui_test_locales_empty_lang");
+        let mut store = sample_store(dir.clone());
+        store.save().unwrap();
+
+        store.add_lang("de");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(dir.join("de.yml")).unwrap();
+        assert!(text.is_empty(), "de.yml must stay empty, got {text:?}");
+    }
+
+    #[test]
+    fn loaded_extension_is_reused() {
+        let dir = temp_dir("trtui_test_locales_extension");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.yaml"), "hello: Hello\n").unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        store.set_translation("hello", "en", "Hi");
+        store.save().unwrap();
+
+        assert!(dir.join("en.yaml").exists());
+        assert!(!dir.join("en.yml").exists());
+    }
+
+    #[test]
+    fn empty_file_still_names_a_language() {
+        let dir = temp_dir("trtui_test_locales_empty_file");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.yml"), "hello: Hello\n").unwrap();
+        fs::write(dir.join("de.yml"), "").unwrap();
+
+        let store = Store::load(dir, &[]).unwrap();
+        assert_eq!(store.langs, vec!["de".to_string(), "en".to_string()]);
+    }
+
+    #[test]
+    fn store_without_keys_has_no_content() {
+        let dir = temp_dir("trtui_test_locales_content");
+        let mut store = Store::fresh(dir, &["en".to_string()]);
+        assert!(!store.has_content());
+        store.add_key("hello");
+        assert!(store.has_content());
+        store.remove_key("hello");
+        assert!(!store.has_content());
     }
 
     #[test]

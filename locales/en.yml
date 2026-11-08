@@ -6,50 +6,48 @@ hint:
   no_keys: No keys yet — add the first one
   no_langs: No languages yet — add the first one
   select_key: Select a key
-table:
-  lang: Language
-  key: Key
-  translation: Translation
-  value: Value
 value:
   empty: —
-  none: (empty)
 sort:
-  enabled: Enabled
-  type:
-    by_name: By name
-    by_length: By length
-  inverse: (reversed)
-  missing_first: Untranslated first
+  field:
+    name: Name
+    length: Length
+    translation: Translation
 action:
   panel: panel
   select: select
+  page: page
   add: add
   delete: delete
   rename: rename
   edit: edit
-  collapse: fold groups
-  order: panel order
-  duplicate: copy catalog
-  sort_panel: Sort panel
+  collapse: fold group
+  collapse_all: fold groups
+  panel_order: panel order
+  sort_panel: sort panel
   search: search
-  search_all: search all
   save: save
   open: open
   quit: quit
   apply: apply
   cancel: cancel
-  yes: yes
-  no: no
-  lang: language
-  new: new editor
-  save_open: Save and Open
-  dont_save_open: Don't Save and Open
+  close: close
+  "yes": "yes"
+  #
+  "no": "no" 
+  language: language
+  new_editor: new editor
+  priority_up: higher
+  priority_down: lower
+confirm:
+  unsaved: There are unsaved changes.
+  save: Save
+  dont_save: Don't save
+  cancel: Cancel
 dialog:
   new_key: New key
-  rename_key: 'Rename key: %{key}'
   new_lang: New language
-  rename_lang: 'Rename language: %{lang}'
+  rename: "Rename: %{name}"
   edit_translation: Translation [%{lang}] · %{key}
   delete_key: Delete key
   delete_key_q: Delete key «%{key}»?
@@ -58,49 +56,27 @@ dialog:
   delete_group: Delete group
   delete_group_q: Delete group «%{path}» and all its keys?
   quit: Exit
-  quit_q: There are unsaved changes. Save and exit?
   new_editor: New editor
-  new_editor_q: There are unsaved changes. Save and open new editor?
   save_as: Save as
   open: Open localization
   open_folder: Open localization folder
   filter_locale: Localization files
   filter_all: All files
-  path: Path
   format: Format
+  sort_panel: Sort panel
+  language: Language
+  open_choice: Open
 search:
   title: Search
-  panel: Search in panel
-  all: Search everywhere
-  hint: Enter — keep · Esc — clear
 error:
-  read: 'Cannot read %{path}: %{error}'
-  write: 'Cannot write %{path}: %{error}'
-  remove: 'Cannot remove %{path}: %{error}'
-  create_dir: 'Cannot create directory %{path}: %{error}'
-  parse: 'Cannot parse %{path}: %{error}'
-  not_mapping: '%{path}: expected a mapping'
+  io: "Cannot access %{path}: %{error}"
+  parse: "Cannot parse %{path}: %{error}"
+  not_mapping: "%{path}: expected a mapping"
   no_target: No file selected — use save as
 msg:
-  file_missing: '%{path} does not exist — a new one will be created'
-  opened: Opened %{path}
   empty_input: Empty input
-  key_added: 'Key added: %{key}'
-  key_exists: 'Key already exists: %{key}'
-  key_renamed: Renamed %{old} → %{new}
+  exists: "Already exists: %{name}"
   lang_invalid: Invalid language code
-  lang_added: 'Language added: %{lang}'
-  lang_exists: 'Language already exists: %{lang}'
-  lang_renamed: Renamed %{old} → %{new}
-  renamed: Renamed %{old} → %{new}
-  lang_switched: 'Interface language: %{lang}'
-  translation_set: '[%{lang}] %{key} = %{value}'
-  key_deleted: 'Key deleted: %{key}'
-  lang_deleted: 'Language deleted: %{lang}'
-  group_deleted: 'Group deleted: %{path}'
-  duplicated: Built-in catalog copied
-  sorted: 'Sorting: %{sort}'
-  saved: Saved to %{path}
 open:
   choice_file: File
   choice_folder: Folder

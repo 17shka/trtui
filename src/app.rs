@@ -7,7 +7,7 @@ use crossterm::event::{
     self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use ratatui::DefaultTerminal;
-use ratatui_interact::components::{InputState, ListPickerState};
+use ratatui_interact::components::{InputState, ListPickerState, TextAreaState};
 use rust_i18n::{set_locale, t};
 use strum::IntoEnumIterator;
 
@@ -101,6 +101,15 @@ pub enum InputKind {
     EditTranslation { key: String, lang: String },
 }
 
+/// Item whose comment is edited.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CommentTarget {
+    /// Comment at the beginning of a language file or section.
+    Language(String),
+    /// Comment above a key in a language file.
+    Key { key: String, lang: String },
+}
+
 /// What the system file dialog does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NativeAction {
@@ -119,6 +128,8 @@ pub enum AfterSave {
     Quit,
     /// Start a new empty editor.
     Reset,
+    /// Open another localization after saving.
+    Open,
 }
 
 #[derive(Clone)]
@@ -130,6 +141,8 @@ pub enum ConfirmKind {
     Quit,
     /// New empty editor: save / don't save / cancel.
     NewEditor,
+    /// Open another localization: save / don't save / cancel.
+    Open,
 }
 
 pub enum Mode {
@@ -148,6 +161,8 @@ pub enum Mode {
     SortPanel {
         field: SortField,
     },
+    /// Comment editing window.
+    Comment(CommentTarget),
 }
 
 /// What a picker should do after a key press.
@@ -231,6 +246,10 @@ pub struct App {
     pub key_row: usize,
     pub input: InputState,
     pub mode: Mode,
+    /// Whether comments are shown in the panels.
+    pub show_comments: bool,
+    /// Multi-line editor of the comment dialog.
+    pub comment_input: TextAreaState,
     /// Whether there are unsaved changes (file not yet chosen).
     pub dirty: bool,
     pub message: Option<String>,
@@ -391,6 +410,8 @@ impl App {
             key_row: 0,
             input: InputState::empty(),
             mode: Mode::Normal,
+            show_comments: true,
+            comment_input: TextAreaState::empty(),
             dirty: false,
             message,
             quit: false,
@@ -878,6 +899,7 @@ impl App {
             Mode::SelectLang(_) => self.handle_select_lang(key),
             Mode::OpenChoice(_) => self.handle_open_choice(key),
             Mode::SortPanel { .. } => self.handle_sort_panel(key),
+            Mode::Comment(_) => self.handle_comment(key),
         }
     }
 
@@ -912,6 +934,7 @@ impl App {
             (Action::ToggleAllGroups, App::toggle_all_groups),
             (Action::ToggleOrder, App::toggle_order),
             (Action::SortPanel, App::start_sort_panel),
+            (Action::ToggleComments, App::toggle_comments),
         ];
         if let Some((_, handler)) = ACTIONS
             .iter()
@@ -921,7 +944,11 @@ impl App {
             return true;
         }
         if bindings::matches(Action::Open, key) {
-            self.mode = Mode::OpenChoice(ListPickerState::new(2));
+            if self.dirty {
+                self.mode = Mode::Confirm(ConfirmKind::Open);
+            } else {
+                self.start_open_choice();
+            }
             return true;
         }
         if bindings::matches(Action::Quit, key) {
@@ -938,6 +965,7 @@ impl App {
             (Action::Delete, App::start_delete),
             (Action::Rename, App::start_rename),
             (Action::ToggleGroup, App::toggle_single_group),
+            (Action::Comment, App::start_comment),
         ];
         if let Some((_, handler)) = ACTIONS
             .iter()
@@ -1029,6 +1057,11 @@ impl App {
             Some(PickerOutcome::Cancel) => self.mode = self.base_mode(),
             None => {}
         }
+    }
+
+    /// Opens the file/folder choice dialog.
+    fn start_open_choice(&mut self) {
+        self.mode = Mode::OpenChoice(ListPickerState::new(2));
     }
 
     /// Handle open source choice: file or folder.
@@ -1365,6 +1398,7 @@ impl App {
         match Store::load(path, &[]) {
             Ok(store) => {
                 self.store = store;
+                self.dirty = false;
                 self.collapsed.clear();
                 self.search = None;
                 self.search_saved_collapsed = None;
@@ -1386,6 +1420,7 @@ impl App {
                 match self.pending_after_save.take() {
                     Some(AfterSave::Quit) => self.quit = true,
                     Some(AfterSave::Reset) => self.reset_to_empty(),
+                    Some(AfterSave::Open) => self.start_open_choice(),
                     None => self.mode = self.base_mode(),
                 }
             }
@@ -1439,6 +1474,143 @@ impl App {
             .unwrap_or_default()
             .to_string();
         self.start_input(InputKind::EditTranslation { key, lang }, &initial);
+    }
+
+    /// `Ctrl+C` — show or hide comments.
+    fn toggle_comments(&mut self) {
+        self.show_comments = !self.show_comments;
+    }
+
+    /// `c` — edit the comment of the selected language, key or translation.
+    fn start_comment(&mut self) {
+        if !self.store.format.supports_comments() {
+            self.message = Some(t!("msg.comments_unsupported").to_string());
+            return;
+        }
+        let Some(target) = self.comment_target() else {
+            self.message = Some(t!("msg.select_item").to_string());
+            return;
+        };
+        let initial = match &target {
+            CommentTarget::Language(lang) => self
+                .store
+                .lang_comment(lang)
+                .unwrap_or_default()
+                .to_string(),
+            CommentTarget::Key { key, lang } => self
+                .store
+                .comment(key, lang)
+                .unwrap_or_default()
+                .to_string(),
+        };
+        self.comment_input = TextAreaState::new(initial);
+        self.comment_input.move_to_end();
+        self.comment_input.focused = true;
+        self.mode = Mode::Comment(target);
+    }
+
+    /// Comment target of the focused panel.
+    fn comment_target(&self) -> Option<CommentTarget> {
+        match self.focus {
+            Panel::Languages => self.selected_lang().map(CommentTarget::Language),
+            Panel::Keys => {
+                let row = self.selected_key()?;
+                let lang = self.selected_lang()?;
+                Some(CommentTarget::Key {
+                    key: row.path.clone(),
+                    lang,
+                })
+            }
+            Panel::Translations => {
+                let rows = self.tr_rows();
+                let row = rows.get(self.tr_selected())?;
+                if row.path.is_empty() {
+                    return None;
+                }
+                let lang = match self.order {
+                    PanelOrder::LanguagesFirst => self.selected_lang()?,
+                    PanelOrder::KeysFirst => self.lang_rows().get(self.tr_selected())?.code.clone(),
+                };
+                Some(CommentTarget::Key {
+                    key: row.path.clone(),
+                    lang,
+                })
+            }
+        }
+    }
+
+    /// Handles keys in the comment editor.
+    fn handle_comment(&mut self, key: KeyEvent) {
+        if bindings::matches(Action::Cancel, &key) {
+            self.comment_input.focused = false;
+            self.mode = self.base_mode();
+            return;
+        }
+        // Enter applies, a modified Enter (Shift/Ctrl/Alt) starts a new line.
+        if matches!(key.code, KeyCode::Char('\n') | KeyCode::Char('\r')) {
+            self.comment_input.insert_newline();
+            return;
+        }
+        let enter = key.code == KeyCode::Enter;
+        let modified = key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+        if enter && modified {
+            self.comment_input.insert_newline();
+            return;
+        }
+        if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.comment_input.insert_newline();
+            return;
+        }
+        if bindings::matches(Action::CommentApply, &key) {
+            self.confirm_comment();
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Left if ctrl => self.comment_input.move_word_left(),
+            KeyCode::Right if ctrl => self.comment_input.move_word_right(),
+            KeyCode::Left => self.comment_input.move_left(),
+            KeyCode::Right => self.comment_input.move_right(),
+            KeyCode::Up => self.comment_input.move_up(),
+            KeyCode::Down => self.comment_input.move_down(),
+            KeyCode::Home => self.comment_input.move_line_start(),
+            KeyCode::End => self.comment_input.move_line_end(),
+            KeyCode::PageUp => self.comment_input.move_page_up(),
+            KeyCode::PageDown => self.comment_input.move_page_down(),
+            KeyCode::Backspace if ctrl => {
+                self.comment_input.delete_word_backward();
+            }
+            KeyCode::Backspace => {
+                self.comment_input.delete_char_backward();
+            }
+            KeyCode::Delete if ctrl => {
+                self.comment_input.delete_word_forward();
+            }
+            KeyCode::Delete => {
+                self.comment_input.delete_char_forward();
+            }
+            KeyCode::Tab => self.comment_input.insert_tab(),
+            KeyCode::Char(ch) if !ctrl => self.comment_input.insert_char(ch),
+            _ => {}
+        }
+    }
+
+    /// Saves the comment; empty text removes it.
+    fn confirm_comment(&mut self) {
+        let base = self.base_mode();
+        let target = match std::mem::replace(&mut self.mode, base) {
+            Mode::Comment(target) => target,
+            _ => return,
+        };
+        self.comment_input.focused = false;
+        let text = self.comment_input.text().trim().to_string();
+        match target {
+            CommentTarget::Language(lang) => self.store.set_lang_comment(&lang, &text),
+            CommentTarget::Key { key, lang } => self.store.set_comment(&key, &lang, &text),
+        }
+        self.autosave();
     }
 
     /// Search: `f` — in the selected panel, other panels can be switched with Tab.
@@ -1743,6 +1915,16 @@ impl App {
                     self.save_then(AfterSave::Reset);
                 }
             }
+            ConfirmKind::Open => {
+                if cancel {
+                    return;
+                }
+                if yes {
+                    self.save_then(AfterSave::Open);
+                } else {
+                    self.start_open_choice();
+                }
+            }
             ConfirmKind::DeleteKey(key) => {
                 if yes {
                     self.store.remove_key(&key);
@@ -1778,6 +1960,8 @@ impl App {
                 self.start_format_picker();
             } else if after == AfterSave::Quit {
                 self.quit = true;
+            } else if after == AfterSave::Open {
+                self.start_open_choice();
             } else {
                 self.reset_to_empty();
             }
@@ -1790,6 +1974,7 @@ impl App {
         match after {
             AfterSave::Quit => self.quit = true,
             AfterSave::Reset => self.reset_to_empty(),
+            AfterSave::Open => self.start_open_choice(),
         }
     }
 }
@@ -1941,5 +2126,99 @@ mod tests {
         app.start_format_picker();
 
         assert!(matches!(app.mode, Mode::Format(_)));
+    }
+
+    #[test]
+    fn comment_dialog_edits_and_removes_comments() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        app.store.add_key("hello");
+        app.rebuild_tree();
+        app.focus = Panel::Keys;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Comment(CommentTarget::Key { .. })));
+
+        for ch in "Greeting".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.store.comment("hello", "en"), Some("Greeting"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.comment_input.clear();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.store.comment("hello", "en"), None);
+    }
+
+    #[test]
+    fn shift_enter_starts_a_new_comment_line() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        app.store.add_key("hello");
+        app.rebuild_tree();
+        app.focus = Panel::Keys;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        assert_eq!(app.comment_input.text(), "a\nb\nc");
+        assert!(matches!(app.mode, Mode::Comment(_)), "Enter did not apply");
+    }
+
+    #[test]
+    fn opening_another_catalog_asks_about_unsaved_changes() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        app.dirty = true;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Confirm(ConfirmKind::Open)));
+
+        // Cancel keeps the current catalog.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.dirty);
+
+        // "Don't save" continues to the open source choice.
+        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::OpenChoice(_)));
+    }
+
+    #[test]
+    fn ctrl_c_toggles_comment_visibility() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+
+        assert!(app.show_comments);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.show_comments);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.show_comments);
+    }
+
+    #[test]
+    fn json_format_does_not_open_the_comment_dialog() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        app.store.format = Format::JsonV1;
+        app.store.add_key("hello");
+        app.rebuild_tree();
+        app.focus = Panel::Keys;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.message.is_some());
     }
 }

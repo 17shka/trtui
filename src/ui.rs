@@ -1,25 +1,30 @@
 //! Rendering.
 //!
 //! The interface is three panels in the order chosen by [`PanelOrder`], a
-//! status line and the bottom key hints. Lists are drawn with the selection
-//! state kept in [`App`]; dialogs reuse the `ratatui-interact` input, list
-//! picker and checkbox widgets.
+//! status line and the bottom key hints. Rows are wrapped to the panel width;
+//! the middle panel and translations share row heights so items stay opposite
+//! each other even with comments and wrapped text. Dialogs reuse the
+//! `ratatui-interact` text area and list picker widgets.
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap,
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui_interact::components::{
+    ListPicker, ListPickerStyle, TextArea, TextAreaState, WrapMode,
 };
-use ratatui_interact::components::{Input, InputStyle, ListPicker, ListPickerStyle};
 use rust_i18n::t;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, ConfirmKind, InputKind, Mode, Panel, PanelOrder, Picker, TranslationState};
+use crate::app::{
+    App, CommentTarget, ConfirmKind, InputKind, LangRow, Mode, Panel, PanelOrder, Picker, TrRow,
+    TranslationState,
+};
 use crate::bindings::{self, Action};
 use crate::i18n;
 use crate::store::Format;
-use crate::tree::SortDirection;
+use crate::tree::{Row as TreeRow, SortDirection};
 
 /// Bottom hints: actions in display order.
 const HELP: &[Action] = &[
@@ -33,6 +38,8 @@ const HELP: &[Action] = &[
     Action::ToggleAllGroups,
     Action::ToggleOrder,
     Action::SortPanel,
+    Action::Comment,
+    Action::ToggleComments,
     Action::Search,
     Action::Save,
     Action::Open,
@@ -43,6 +50,9 @@ const HELP: &[Action] = &[
 
 /// Keys panel maximal width.
 const KEYS_MAX_WIDTH: u16 = 40;
+
+/// Translations panel maximal base width before extra space is distributed.
+const TRANSLATIONS_MAX_WIDTH: u16 = 60;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -87,6 +97,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Mode::Format(_) => draw_formats(frame, app, area),
         Mode::OpenChoice(_) => draw_open_choice(frame, app, area),
         Mode::SortPanel { .. } => draw_sort_panel(frame, app, area),
+        Mode::Comment(target) => draw_comment(frame, app, target, area),
     }
 }
 
@@ -119,30 +130,61 @@ fn border_style(focused: bool) -> Style {
     }
 }
 
+/// Maximum height of an expanded search field.
+const SEARCH_MAX_HEIGHT: u16 = 8;
+
 /// Main panels in screen order; each panel gets a search field while searching.
 fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
     let panels = app.panels();
-    let constraints = panels.iter().map(|panel| match panel {
-        Panel::Languages => Constraint::Length(langs_width(app)),
-        Panel::Keys => Constraint::Length(keys_width(app)),
-        Panel::Translations => Constraint::Fill(1),
-    });
-    let cols = Layout::horizontal(constraints).split(area);
+    let widths = panel_widths(app, area.width, panels);
+    let cols =
+        Layout::horizontal(widths.iter().map(|width| Constraint::Length(*width))).split(area);
 
+    // The search fields share one height so the paired panels stay aligned.
+    let search_height = if app.search.is_some() {
+        panels
+            .iter()
+            .zip(cols.iter())
+            .map(|(panel, col)| search_input_height(app, *panel, *col))
+            .max()
+            .unwrap_or(3)
+    } else {
+        0
+    };
+
+    let mut contents = Vec::with_capacity(panels.len());
     for (panel, col) in panels.iter().zip(cols.iter()) {
-        let content = if app.search.is_some() {
-            let rows = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(*col);
+        let content = if search_height > 0 {
+            let rows = Layout::vertical([Constraint::Length(search_height), Constraint::Min(0)])
+                .split(*col);
             draw_search_input(frame, app, rows[0], *panel);
             rows[1]
         } else {
             *col
         };
-        match panel {
-            Panel::Languages => draw_lang_list(frame, app, content),
-            Panel::Keys => draw_key_tree(frame, app, content),
-            Panel::Translations => draw_translations(frame, app, content),
-        }
+        contents.push((*panel, content));
     }
+
+    if contents.len() == 3 {
+        draw_single_panel(frame, app, contents[0].1, contents[0].0);
+        draw_paired_panels(frame, app, contents[1].1, contents[2].1, contents[1].0);
+    }
+}
+
+/// Height of the search field needed to show its whole query.
+fn search_input_height(app: &App, panel: Panel, area: Rect) -> u16 {
+    let Some(search) = app.search.as_ref() else {
+        return 3;
+    };
+    let (text, cursor) = search
+        .input(panel)
+        .map(|input| (input.text.as_str(), input.cursor_pos))
+        .unwrap_or(("", 0));
+    let mut state = text_area_state(text, cursor);
+    state.focused = search.panel == panel && !search.fixed;
+    let width = area.width.saturating_sub(2) as usize;
+    let lines = visual_lines(&state, width) as u16;
+    (lines + 2).clamp(3, SEARCH_MAX_HEIGHT)
 }
 
 /// Search field at the beginning of a panel.
@@ -150,21 +192,47 @@ fn draw_search_input(frame: &mut Frame, app: &App, area: Rect, panel: Panel) {
     let Some(search) = app.search.as_ref() else {
         return;
     };
-    let mut state = search.input(panel).cloned().unwrap_or_default();
+    let Some(input) = search.input(panel) else {
+        return;
+    };
+    let mut state = text_area_state(&input.text, input.cursor_pos);
     state.focused = search.panel == panel && !search.fixed;
     let color = if search.panel == panel {
         Color::Cyan
     } else {
         Color::DarkGray
     };
-    let style = InputStyle::default()
-        .focused_border(color)
-        .unfocused_border(color);
     let title = t!("search.title").to_string();
-    Input::new(&state)
+    TextArea::new()
         .label(&title)
-        .style(style)
-        .render_stateful(frame, area);
+        .border_color(color)
+        .wrap_mode(WrapMode::Soft)
+        .render_stateful(frame, area, &mut state);
+}
+
+/// Text area state that mirrors a single-line input.
+fn text_area_state(text: &str, cursor: usize) -> TextAreaState {
+    let mut state = TextAreaState::new(text);
+    state.focused = true;
+    state.cursor_line = 0;
+    state.cursor_col = cursor.min(text.chars().count());
+    state
+}
+
+/// Visual lines of a text area, including the extra cursor row that appears
+/// when the cursor is at the end of a line that exactly fills the width.
+fn visual_lines(state: &TextAreaState, width: usize) -> usize {
+    let mut lines = state.visual_line_count(width);
+    if state.focused
+        && width > 0
+        && let Some(text) = state.lines.get(state.cursor_line)
+    {
+        let chars = text.chars().count();
+        if chars > 0 && state.cursor_col >= chars && chars % width == 0 {
+            lines += 1;
+        }
+    }
+    lines
 }
 
 /// Width of the keys panel: as much as the tree needs, within limits.
@@ -173,11 +241,15 @@ fn keys_width(app: &App) -> u16 {
         .tree
         .rows
         .iter()
-        .map(|row| row.prefix.chars().count() + row.name.chars().count() + 2)
+        .map(|row| {
+            UnicodeWidthStr::width(row.prefix.as_str())
+                + UnicodeWidthStr::width(row.name.as_str())
+                + 2
+        })
         .max()
         .unwrap_or(0) as u16;
     let title = format!(" {} — {} ", t!("panel.keys"), app.store.keys.len());
-    let min_width = title.chars().count() as u16;
+    let min_width = UnicodeWidthStr::width(title.as_str()) as u16;
     (needed + 4).max(min_width).min(KEYS_MAX_WIDTH)
 }
 
@@ -187,7 +259,7 @@ fn langs_width(app: &App) -> u16 {
         .lang_rows()
         .iter()
         .map(|row| {
-            row.code.chars().count()
+            UnicodeWidthStr::width(row.code.as_str())
                 + 1
                 + row.translated.to_string().chars().count()
                 + 1
@@ -197,15 +269,353 @@ fn langs_width(app: &App) -> u16 {
         .max()
         .unwrap_or(0) as u16;
     let title = format!(" {} ", t!("panel.languages"));
-    let min_width = title.chars().count() as u16;
+    let min_width = UnicodeWidthStr::width(title.as_str()) as u16;
     (needed + 4).max(min_width).min(KEYS_MAX_WIDTH)
 }
 
-/// Languages list: code and translated key count.
-fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Panel::Languages;
-    let rows = app.lang_rows();
-    let items: Vec<ListItem> = rows
+/// Minimal width of the translations panel: its widest visible value.
+fn translations_width(app: &App) -> u16 {
+    let content = app
+        .tr_rows()
+        .iter()
+        .map(|row| {
+            let text = if row.missing && !row.is_group {
+                t!("value.empty").to_string()
+            } else {
+                row.right.clone()
+            };
+            text.lines().map(UnicodeWidthStr::width).max().unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0);
+    let title = format!(" {} ", t!("panel.translations"));
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    (content + 4)
+        .max(title_width + 4)
+        .min(TRANSLATIONS_MAX_WIDTH as usize) as u16
+}
+
+/// Distributes the space left after the minimal widths proportionally.
+///
+/// Every panel gets its minimum plus a share of the leftover space weighted by
+/// that minimum, so a panel that needs more content space keeps growing faster.
+fn distribute_widths(needs: &[u16], total: u16) -> Vec<u16> {
+    if needs.is_empty() {
+        return Vec::new();
+    }
+    let sum: u32 = needs.iter().map(|need| *need as u32).sum();
+    if sum == 0 {
+        return vec![0; needs.len()];
+    }
+    let total = total as u32;
+    let mut widths: Vec<u32> = if total >= sum {
+        needs
+            .iter()
+            .map(|need| {
+                let need = *need as u32;
+                need + (total - sum) * need / sum
+            })
+            .collect()
+    } else {
+        needs
+            .iter()
+            .map(|need| (*need as u32) * total / sum)
+            .collect()
+    };
+    let used: u32 = widths.iter().sum();
+    let remainder = total.saturating_sub(used);
+    if let Some((idx, _)) = needs.iter().enumerate().max_by_key(|(_, need)| **need) {
+        widths[idx] += remainder;
+    }
+    widths.into_iter().map(|width| width as u16).collect()
+}
+
+/// Widths of the panels in screen order.
+fn panel_widths(app: &App, total: u16, panels: &[Panel]) -> Vec<u16> {
+    let needs: Vec<u16> = panels
+        .iter()
+        .map(|panel| match panel {
+            Panel::Languages => langs_width(app),
+            Panel::Keys => keys_width(app),
+            Panel::Translations => translations_width(app),
+        })
+        .collect();
+    distribute_widths(&needs, total)
+}
+
+/// A panel row: comments are shown above the item text.
+struct PanelRow {
+    comments: Vec<Line<'static>>,
+    lines: Vec<Line<'static>>,
+}
+
+impl PanelRow {
+    fn height(&self) -> u16 {
+        (self.comments.len() + self.lines.len()).max(1) as u16
+    }
+}
+
+/// Row content shared by two paired panels and padded to one height.
+struct AlignedRow {
+    left: Vec<Line<'static>>,
+    right: Vec<Line<'static>>,
+    height: u16,
+}
+
+/// Draws a standalone panel: languages or keys.
+fn draw_single_panel(frame: &mut Frame, app: &App, area: Rect, panel: Panel) {
+    let inner = draw_block(frame, area, &panel_title(app, panel), app.focus == panel);
+    let width = inner.width.saturating_sub(2) as usize;
+    let rows = match panel {
+        Panel::Languages => language_rows(app, width),
+        Panel::Keys => key_rows(app, width),
+        Panel::Translations => translation_rows(app, width),
+    };
+    if rows.is_empty() {
+        render_centered_hint(frame, inner, &panel_hint(panel));
+        return;
+    }
+    let selected = match panel {
+        Panel::Languages => app.lang_idx,
+        _ => app.key_row,
+    };
+    let heights: Vec<u16> = rows.iter().map(PanelRow::height).collect();
+    draw_rows(frame, inner, &rows, &heights, selected, true);
+}
+
+/// Draws the middle panel and translations with synchronized row heights.
+fn draw_paired_panels(
+    frame: &mut Frame,
+    app: &App,
+    middle_area: Rect,
+    translations_area: Rect,
+    middle_panel: Panel,
+) {
+    let middle_inner = draw_block(
+        frame,
+        middle_area,
+        &panel_title(app, middle_panel),
+        app.focus == middle_panel,
+    );
+    let translations_inner = draw_block(
+        frame,
+        translations_area,
+        &panel_title(app, Panel::Translations),
+        app.focus == Panel::Translations,
+    );
+
+    let middle_width = middle_inner.width.saturating_sub(2) as usize;
+    let translations_width = translations_inner.width as usize;
+    let middle_rows = match middle_panel {
+        Panel::Languages => language_rows(app, middle_width),
+        _ => key_rows(app, middle_width),
+    };
+    let translations_rows = translation_rows(app, translations_width);
+
+    if middle_rows.is_empty() {
+        render_centered_hint(frame, middle_inner, &panel_hint(middle_panel));
+    }
+    if translations_rows.is_empty() {
+        render_centered_hint(frame, translations_inner, &panel_hint(Panel::Translations));
+    }
+    if middle_rows.is_empty() && translations_rows.is_empty() {
+        return;
+    }
+
+    let aligned = align_rows(&middle_rows, &translations_rows);
+    let heights: Vec<u16> = aligned.iter().map(|row| row.height).collect();
+    let selected = match middle_panel {
+        Panel::Languages => app.lang_idx,
+        _ => app.key_row,
+    };
+    let viewport = middle_inner.height.min(translations_inner.height);
+    let offset = scroll_offset(&heights, selected, viewport);
+    let start = row_index(&heights, offset);
+    let mut y = middle_inner.y;
+    for (idx, row) in aligned.iter().enumerate().skip(start) {
+        if y >= middle_inner.bottom() || y >= translations_inner.bottom() {
+            break;
+        }
+        let height = row.height;
+        let left_height = height.min(middle_inner.bottom() - y);
+        let right_height = height.min(translations_inner.bottom() - y);
+        if left_height > 0 {
+            render_row(
+                frame,
+                middle_inner,
+                y,
+                left_height,
+                row.left.get(..left_height as usize).unwrap_or(&row.left),
+                idx == selected,
+                true,
+            );
+        }
+        if right_height > 0 {
+            render_row(
+                frame,
+                translations_inner,
+                y,
+                right_height,
+                row.right.get(..right_height as usize).unwrap_or(&row.right),
+                idx == selected,
+                false,
+            );
+        }
+        y += height;
+    }
+}
+
+fn draw_block(frame: &mut Frame, area: Rect, title: &str, focused: bool) -> Rect {
+    let block = Block::bordered()
+        .title(title.to_string())
+        .border_style(border_style(focused));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+fn panel_title(app: &App, panel: Panel) -> String {
+    match panel {
+        Panel::Languages => format!(" {} ", t!("panel.languages")),
+        Panel::Keys => format!(" {} — {} ", t!("panel.keys"), app.store.keys.len()),
+        Panel::Translations => format!(" {} ", t!("panel.translations")),
+    }
+}
+
+fn panel_hint(_panel: Panel) -> String {
+    t!("value.empty").to_string()
+}
+
+fn draw_rows(
+    frame: &mut Frame,
+    area: Rect,
+    rows: &[PanelRow],
+    heights: &[u16],
+    selected: usize,
+    gutter: bool,
+) {
+    let offset = scroll_offset(heights, selected, area.height);
+    let start = row_index(heights, offset);
+    let mut y = area.y;
+    for (idx, row) in rows.iter().enumerate().skip(start) {
+        if y >= area.bottom() {
+            break;
+        }
+        let height = heights[idx];
+        let visible = height.min(area.bottom() - y);
+        let mut lines = Vec::with_capacity(height as usize);
+        lines.extend(row.comments.iter().cloned());
+        lines.extend(row.lines.iter().cloned());
+        lines.resize(height as usize, Line::default());
+        lines.truncate(visible as usize);
+        render_row(frame, area, y, visible, &lines, idx == selected, gutter);
+        y += height;
+    }
+}
+
+fn align_rows(left: &[PanelRow], right: &[PanelRow]) -> Vec<AlignedRow> {
+    let count = left.len().max(right.len());
+    (0..count)
+        .map(|idx| {
+            let left = left.get(idx);
+            let right = right.get(idx);
+            let comment_height = left
+                .map_or(0, |row| row.comments.len())
+                .max(right.map_or(0, |row| row.comments.len()));
+            let text_height = left
+                .map_or(0, |row| row.lines.len())
+                .max(right.map_or(0, |row| row.lines.len()))
+                .max(1);
+            let height = comment_height + text_height;
+            AlignedRow {
+                left: compose_side(left, comment_height, height),
+                right: compose_side(right, comment_height, height),
+                height: height as u16,
+            }
+        })
+        .collect()
+}
+
+/// Comments first, then blank padding so text starts at the same line on both sides.
+fn compose_side(
+    row: Option<&PanelRow>,
+    comment_height: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(height);
+    if let Some(row) = row {
+        lines.extend(row.comments.iter().cloned());
+    }
+    lines.resize(comment_height, Line::default());
+    if let Some(row) = row {
+        lines.extend(row.lines.iter().cloned());
+    }
+    lines.resize(height, Line::default());
+    lines
+}
+
+fn render_row(
+    frame: &mut Frame,
+    area: Rect,
+    y: u16,
+    height: u16,
+    lines: &[Line<'static>],
+    selected: bool,
+    gutter: bool,
+) {
+    let rect = Rect::new(area.x, y, area.width, height);
+    let mut rendered = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let mut spans = Vec::with_capacity(line.spans.len() + 1);
+        if gutter {
+            let marker = if selected && idx == 0 { "▌ " } else { "  " };
+            spans.push(Span::styled(marker, Style::default().fg(Color::Yellow)));
+        }
+        spans.extend(line.spans.iter().cloned());
+        rendered.push(Line::from(spans));
+    }
+    let style = if selected {
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    frame.render_widget(Paragraph::new(Text::from(rendered)).style(style), rect);
+}
+
+/// Start row that keeps the selected row visible.
+fn scroll_offset(heights: &[u16], selected: usize, viewport: u16) -> u32 {
+    let Some(last) = heights.len().checked_sub(1) else {
+        return 0;
+    };
+    let selected = selected.min(last);
+    let before: u32 = heights[..selected]
+        .iter()
+        .map(|height| *height as u32)
+        .sum();
+    let own = heights[selected] as u32;
+    if own >= viewport as u32 {
+        before
+    } else {
+        (before + own).saturating_sub(viewport as u32)
+    }
+}
+
+fn row_index(heights: &[u16], offset: u32) -> usize {
+    let mut used = 0u32;
+    for (idx, height) in heights.iter().enumerate() {
+        if used + *height as u32 > offset {
+            return idx;
+        }
+        used += *height as u32;
+    }
+    heights.len().saturating_sub(1)
+}
+
+/// Languages rows: code, translated count and the language comment above.
+fn language_rows(app: &App, width: usize) -> Vec<PanelRow> {
+    app.lang_rows()
         .iter()
         .map(|row| {
             let code_style = match app.lang_state(&row.code) {
@@ -213,47 +623,40 @@ fn draw_lang_list(frame: &mut Frame, app: &App, area: Rect) {
                 TranslationState::Partial => Style::default().fg(Color::Yellow),
                 TranslationState::Missing => Style::default().fg(Color::Red),
             };
-            let spans = vec![
-                Span::styled(row.code.clone(), code_style),
-                Span::styled(
-                    format!(" {}/{}   ", row.translated, row.total),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ];
-            ListItem::new(Line::from(spans))
+            let comments = if app.show_comments {
+                app.store
+                    .lang_comment(&row.code)
+                    .map(|comment| comment_lines(comment, width, ""))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            PanelRow {
+                comments,
+                lines: language_text_lines(row, width, code_style),
+            }
         })
-        .collect();
-
-    let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(format!(" {} ", t!("panel.languages")))
-                .border_style(border_style(focused)),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▌ ");
-
-    let mut state = ListState::default();
-    if !rows.is_empty() {
-        state.select(Some(app.lang_idx.min(rows.len() - 1)));
-    }
-    frame.render_stateful_widget(list, area, &mut state);
-
-    if rows.is_empty() {
-        render_hint(frame, area, &t!("hint.no_langs"));
-    }
+        .collect()
 }
 
-/// Key tree: dot paths shown as hierarchy.
-fn draw_key_tree(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Panel::Keys;
+fn language_text_lines(row: &LangRow, width: usize, code_style: Style) -> Vec<Line<'static>> {
+    let count = format!(" {}/{}", row.translated, row.total);
+    if UnicodeWidthStr::width(row.code.as_str()) + UnicodeWidthStr::width(count.as_str()) <= width {
+        return vec![Line::from(vec![
+            Span::styled(row.code.clone(), code_style),
+            Span::styled(count, Style::default().fg(Color::DarkGray)),
+        ])];
+    }
+    wrap_text(&format!("{}{}", row.code, count), width, width)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, code_style)))
+        .collect()
+}
+
+/// Key tree rows: comments above each key.
+fn key_rows(app: &App, width: usize) -> Vec<PanelRow> {
     let lang = app.selected_lang();
-    let items: Vec<ListItem> = app
-        .tree
+    app.tree
         .rows
         .iter()
         .map(|row| {
@@ -278,88 +681,91 @@ fn draw_key_tree(frame: &mut Frame, app: &App, area: Rect) {
                 TranslationState::Partial => Style::default().fg(Color::Yellow),
                 TranslationState::Missing => Style::default().fg(Color::Red),
             };
-
-            ListItem::new(Line::from(vec![
-                Span::styled(row.prefix.clone(), Style::default().fg(Color::DarkGray)),
-                Span::styled(row.name.clone(), name_style),
-            ]))
+            let comment = if app.show_comments {
+                lang.as_ref()
+                    .and_then(|lang| app.store.comment(&row.path, lang))
+            } else {
+                None
+            };
+            PanelRow {
+                comments: comment
+                    .map(|comment| comment_lines(comment, width, &key_comment_indent(&row.prefix)))
+                    .unwrap_or_default(),
+                lines: key_text_lines(row, width, name_style),
+            }
         })
-        .collect();
-
-    let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(format!(" {} — {} ", t!("panel.keys"), app.store.keys.len()))
-                .border_style(border_style(focused)),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▌ ");
-
-    let mut state = ListState::default();
-    if !app.tree.rows.is_empty() {
-        state.select(Some(app.key_row.min(app.tree.rows.len() - 1)));
-    }
-    frame.render_stateful_widget(list, area, &mut state);
-
-    if app.tree.rows.is_empty() {
-        render_hint(frame, area, &t!("hint.no_keys"));
-    }
+        .collect()
 }
 
-/// Translations: rows match the middle panel.
-fn draw_translations(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Panel::Translations;
-    let rows_data = app.tr_rows();
+fn key_text_lines(row: &TreeRow, width: usize, name_style: Style) -> Vec<Line<'static>> {
+    let prefix_width = UnicodeWidthStr::width(row.prefix.as_str());
+    let total_width = prefix_width + UnicodeWidthStr::width(row.name.as_str());
+    if total_width <= width {
+        return vec![Line::from(vec![
+            Span::styled(row.prefix.clone(), Style::default().fg(Color::DarkGray)),
+            Span::styled(row.name.clone(), name_style),
+        ])];
+    }
 
-    let rows: Vec<Row> = rows_data
-        .iter()
-        .map(|row| {
-            let lines: Vec<Line> = if row.is_group {
-                let style = match row.state {
-                    TranslationState::Complete => Style::default().fg(Color::DarkGray),
-                    TranslationState::Partial => Style::default().fg(Color::Yellow),
-                    TranslationState::Missing => Style::default().fg(Color::Red),
-                };
-                vec![Line::from(Span::styled(row.right.clone(), style))]
-            } else if row.missing {
-                vec![Line::from(Span::styled(
-                    t!("value.empty").to_string(),
+    let available = width.saturating_sub(prefix_width).max(1);
+    let indent = prefix_width.min(width.saturating_sub(1));
+    wrap_text(&row.name, available, available)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            let mut spans = Vec::with_capacity(2);
+            if idx == 0 {
+                spans.push(Span::styled(
+                    row.prefix.clone(),
                     Style::default().fg(Color::DarkGray),
-                ))]
-            } else {
-                let style = if row.placeholders_differ {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default()
-                };
-                vec![Line::from(spans_with_placeholders(&row.right, style))]
-            };
-            Row::new(vec![Cell::from(ratatui::text::Text::from(lines))])
+                ));
+            } else if indent > 0 {
+                spans.push(Span::raw(" ".repeat(indent)));
+            }
+            spans.push(Span::styled(chunk, name_style));
+            Line::from(spans)
         })
-        .collect();
+        .collect()
+}
 
-    let table = Table::new(rows, [Constraint::Min(0)])
-        .column_spacing(1)
-        .block(
-            Block::bordered()
-                .title(format!(" {} ", t!("panel.translations")))
-                .border_style(border_style(focused)),
-        )
-        .row_highlight_style(Style::default().bg(Color::DarkGray));
+/// Translation rows: comments live in the keys panel only.
+fn translation_rows(app: &App, width: usize) -> Vec<PanelRow> {
+    app.tr_rows()
+        .iter()
+        .map(|row| PanelRow {
+            comments: Vec::new(),
+            lines: translation_text_lines(row, width),
+        })
+        .collect()
+}
 
-    let mut state = TableState::default();
-    if !rows_data.is_empty() {
-        state.select(Some(app.tr_selected().min(rows_data.len() - 1)));
+fn translation_text_lines(row: &TrRow, width: usize) -> Vec<Line<'static>> {
+    if row.is_group {
+        let style = match row.state {
+            TranslationState::Complete => Style::default().fg(Color::DarkGray),
+            TranslationState::Partial => Style::default().fg(Color::Yellow),
+            TranslationState::Missing => Style::default().fg(Color::Red),
+        };
+        return wrap_text(&row.right, width, width)
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, style)))
+            .collect();
     }
-    frame.render_stateful_widget(table, area, &mut state);
-
-    if rows_data.is_empty() {
-        render_hint(frame, area, &t!("hint.select_key"));
+    if row.missing {
+        return vec![Line::from(Span::styled(
+            t!("value.empty").to_string(),
+            Style::default().fg(Color::DarkGray),
+        ))];
     }
+    let style = if row.placeholders_differ {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    };
+    wrap_text(&row.right, width, width)
+        .into_iter()
+        .map(|line| Line::from(spans_with_placeholders(&line, style)))
+        .collect()
 }
 
 /// Sort settings: one three-state checkbox row per field.
@@ -374,13 +780,30 @@ fn draw_sort_panel(frame: &mut Frame, app: &App, area: Rect) {
     let config = app.sort_config();
     let fields = config.ordered_fields();
 
-    let width = 48.min(area.width.saturating_sub(4)).max(30);
-    let height = (fields.len() as u16 + 3).min(area.height.saturating_sub(2));
-    let target = match app.sort_target() {
-        Panel::Languages => t!("panel.languages"),
-        _ => t!("panel.keys"),
-    };
-    let title = format!("{} — {target}", t!("dialog.sort_panel"));
+    let label_width = fields
+        .iter()
+        .map(|field| UnicodeWidthStr::width(i18n::sort_field(*field).as_str()))
+        .max()
+        .unwrap_or(0);
+    let max_width = area.width.saturating_sub(4).max(24);
+    let title = format!(
+        "{} — {}",
+        t!("dialog.sort_panel"),
+        match app.sort_target() {
+            Panel::Languages => t!("panel.languages"),
+            _ => t!("panel.keys"),
+        }
+    );
+    let hint = edit_close_hint();
+    let hint_width = UnicodeWidthStr::width(hint.as_str());
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    let width = (title_width + 4)
+        .max(label_width + 8)
+        .max(hint_width + 4)
+        .max(24)
+        .min(max_width as usize) as u16;
+    let max_height = area.height.saturating_sub(2).max(5);
+    let height = (fields.len() as u16 + 3).min(max_height);
     let inner = dialog_frame(frame, area, width, height, &title, Color::Cyan);
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
@@ -412,7 +835,7 @@ fn draw_sort_panel(frame: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    render_hint_at(frame, parts[1], &edit_close_hint());
+    render_hint_at(frame, parts[1], &hint);
 }
 
 /// Splits text into spans, highlighting rust-i18n placeholders.
@@ -442,6 +865,149 @@ fn spans_with_placeholders(text: &str, style: Style) -> Vec<Span<'static>> {
         spans.push(Span::styled(rest.to_string(), style));
     }
     spans
+}
+
+/// Comment lines with a `#` prefix, wrapped to the panel width.
+fn comment_lines(comment: &str, width: usize, indent: &str) -> Vec<Line<'static>> {
+    let style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::ITALIC);
+    let indent_width = UnicodeWidthStr::width(indent);
+    let available = width.saturating_sub(indent_width + 2).max(1);
+    let mut out = Vec::new();
+    for raw in comment.split('\n') {
+        if raw.is_empty() {
+            out.push(Line::from(Span::styled(format!("{indent}#"), style)));
+            continue;
+        }
+        for chunk in wrap_line(raw, available) {
+            out.push(Line::from(Span::styled(
+                format!("{indent}# {chunk}"),
+                style,
+            )));
+        }
+    }
+    out
+}
+
+/// Comment indentation of a key: comments look like children of the key.
+fn key_comment_indent(prefix: &str) -> String {
+    if prefix.is_empty() {
+        return String::new();
+    }
+    let base = prefix
+        .strip_suffix("├── ")
+        .or_else(|| prefix.strip_suffix("└── "))
+        .unwrap_or(prefix);
+    format!("{base}│ ")
+}
+
+/// Wraps text to the given display widths. The first logical line uses
+/// `first_width`, the rest use `rest_width`.
+fn wrap_text(text: &str, first_width: usize, rest_width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut first = true;
+    for raw in text.split('\n') {
+        let width = if first { first_width } else { rest_width };
+        first = false;
+        if raw.is_empty() {
+            out.push(String::new());
+        } else {
+            out.extend(wrap_line(raw, width.max(1)));
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Wraps one line, preferring spaces and hard-splitting long words.
+fn wrap_line(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    let mut last_space: Option<usize> = None;
+
+    for ch in text.chars() {
+        let char_width = ch.width().unwrap_or(0);
+        if current_width + char_width > width && !current.is_empty() {
+            if let Some(space) = last_space {
+                let rest = current[space + 1..].to_string();
+                lines.push(current[..space].trim_end().to_string());
+                current = rest;
+                current_width = UnicodeWidthStr::width(current.as_str());
+                last_space = None;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0;
+            }
+        }
+        if ch == ' ' && current.trim().is_empty() && !lines.is_empty() {
+            continue;
+        }
+        if ch == ' ' {
+            last_space = Some(current.len());
+        }
+        current.push(ch);
+        current_width += char_width;
+    }
+    if !current.trim_end().is_empty() || lines.is_empty() {
+        lines.push(current.trim_end().to_string());
+    }
+    lines
+}
+
+/// Comment editing window with a multi-line editor.
+fn draw_comment(frame: &mut Frame, app: &App, target: &CommentTarget, area: Rect) {
+    let title = match target {
+        CommentTarget::Language(lang) => t!("dialog.lang_comment", lang = lang).to_string(),
+        CommentTarget::Key { key, lang } => {
+            t!("dialog.key_comment", key = key, lang = lang).to_string()
+        }
+    };
+    let hint = format!(
+        "{} {}  ·  {} {}",
+        bindings::hint(Action::CommentApply),
+        i18n::action_label(Action::CommentApply),
+        bindings::hint(Action::Cancel),
+        i18n::action_label(Action::Cancel),
+    );
+    let max_width = area.width.saturating_sub(4).max(30);
+    let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
+    let hint_width = UnicodeWidthStr::width(hint.as_str()) as u16;
+    let mut state = app.comment_input.clone();
+    state.focused = true;
+    let text_width = state
+        .lines
+        .iter()
+        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .max()
+        .unwrap_or(0) as u16;
+    let width = (title_width + 4)
+        .max(text_width + 4)
+        .max(hint_width + 4)
+        .max(30)
+        .min(max_width);
+    let max_height = area.height.saturating_sub(2).max(5);
+    let inner_width = width.saturating_sub(2) as usize;
+    let lines = visual_lines(&state, inner_width) as u16;
+    let height = (lines + 3).max(5).min(max_height);
+    let inner = dialog_frame(frame, area, width, height, &title, Color::Yellow);
+    let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
+
+    let placeholder = t!("dialog.comment_placeholder").to_string();
+    TextArea::new()
+        .with_border(false)
+        .placeholder(&placeholder)
+        .wrap_mode(WrapMode::Soft)
+        .render_stateful(frame, parts[0], &mut state);
+
+    render_hint_at(frame, parts[1], &hint);
 }
 
 /// Bottom line: errors only.
@@ -533,30 +1099,54 @@ fn draw_picker(
     items: &[String],
     hint: &str,
 ) {
-    let width = 60.min(area.width.saturating_sub(4)).max(30);
-    let height = (items.len() as u16 + 7)
-        .min(area.height.saturating_sub(2))
-        .max(8);
+    let max_width = area.width.saturating_sub(4).max(30);
+    let title_width = UnicodeWidthStr::width(title) as u16;
+    let item_width = items
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item.as_str()))
+        .max()
+        .unwrap_or(0) as u16;
+    let query_text_width = UnicodeWidthStr::width(picker.query.text.as_str()) as u16;
+    let hint_width = UnicodeWidthStr::width(hint) as u16;
+    let width = (title_width + 4)
+        .max(item_width + 4)
+        .max(query_text_width + 4)
+        .max(hint_width + 4)
+        .max(30)
+        .min(max_width);
+    let max_height = area.height.saturating_sub(2).max(6);
+    let query_width = width.saturating_sub(4) as usize;
+    let mut query = text_area_state(&picker.query.text, picker.query.cursor_pos);
+    let query_lines = visual_lines(&query, query_width).clamp(1, 6) as u16;
+    let query_height = (query_lines + 2).min(max_height.saturating_sub(4)).max(3);
+    let list_height =
+        (items.len().max(1) as u16).min(max_height.saturating_sub(query_height + 3).max(1));
+    let height = (query_height + list_height + 3).min(max_height).max(6);
     let inner = dialog_frame(frame, area, width, height, title, Color::Yellow);
     let parts = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(query_height),
         Constraint::Min(1),
         Constraint::Length(1),
     ])
     .split(inner);
 
     let title = t!("search.title").to_string();
-    let mut query = picker.query.clone();
     query.focused = true;
-    Input::new(&query)
+    TextArea::new()
         .label(&title)
-        .render_stateful(frame, parts[0]);
+        .border_color(Color::Yellow)
+        .wrap_mode(WrapMode::Soft)
+        .render_stateful(frame, parts[0], &mut query);
 
     let mut list_state = picker.state.clone();
-    list_state.set_total(items.len());
-    list_state.ensure_visible(parts[1].height as usize);
-    let list = ListPicker::new(items, &list_state).style(list_style());
-    frame.render_widget(list, parts[1]);
+    if items.is_empty() {
+        render_centered_hint(frame, parts[1], &t!("value.empty"));
+    } else {
+        list_state.set_total(items.len());
+        list_state.ensure_visible(parts[1].height as usize);
+        let list = ListPicker::new(items, &list_state).style(list_style());
+        frame.render_widget(list, parts[1]);
+    }
 
     render_hint_at(frame, parts[2], hint);
 }
@@ -605,23 +1195,31 @@ fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
         t!("open.choice_file").to_string(),
         t!("open.choice_folder").to_string(),
     ];
-    let width = 36.min(area.width.saturating_sub(4)).max(24);
-    let height = 7.min(area.height.saturating_sub(2));
-    let inner = dialog_frame(
-        frame,
-        area,
-        width,
-        height,
-        t!("dialog.open_choice").as_ref(),
-        Color::Yellow,
-    );
+    let title = t!("dialog.open_choice").to_string();
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    let item_width = items
+        .iter()
+        .map(|item| UnicodeWidthStr::width(item.as_str()))
+        .max()
+        .unwrap_or(0);
+    let max_width = area.width.saturating_sub(4).max(24);
+    let hint = apply_cancel_hint();
+    let hint_width = UnicodeWidthStr::width(hint.as_str());
+    let width = (title_width + 4)
+        .max(item_width + 4)
+        .max(hint_width + 4)
+        .max(24)
+        .min(max_width as usize) as u16;
+    let max_height = area.height.saturating_sub(2).max(5);
+    let height = (items.len() as u16 + 3).min(max_height);
+    let inner = dialog_frame(frame, area, width, height, &title, Color::Yellow);
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
     let mut list_state = state.clone();
     list_state.set_total(items.len());
     list_state.ensure_visible(parts[0].height as usize);
     let list = ListPicker::new(&items, &list_state).style(list_style());
     frame.render_widget(list, parts[0]);
-    render_hint_at(frame, parts[1], &apply_cancel_hint());
+    render_hint_at(frame, parts[1], &hint);
 }
 
 /// Text input dialog with an apply/cancel hint.
@@ -637,21 +1235,31 @@ fn draw_input(frame: &mut Frame, app: &App, kind: &InputKind, area: Rect) {
         }
     };
 
-    let width = 64.min(area.width.saturating_sub(4)).max(20);
-    let inner = dialog_frame(frame, area, width, 5, &title, Color::Yellow);
-    let parts = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .split(inner);
+    let hint = apply_cancel_hint();
+    let max_width = area.width.saturating_sub(4).max(20);
+    let title_width = UnicodeWidthStr::width(title.as_str()) as u16;
+    let text_width = UnicodeWidthStr::width(app.input.text.as_str()) as u16;
+    let hint_width = UnicodeWidthStr::width(hint.as_str()) as u16;
+    let width = (text_width + 4)
+        .max(title_width + 4)
+        .max(hint_width + 4)
+        .max(30)
+        .min(max_width);
+    let max_height = area.height.saturating_sub(2).max(5);
+    let inner_text_width = width.saturating_sub(2) as usize;
+    let mut input = text_area_state(&app.input.text, app.input.cursor_pos);
+    let max_lines = max_height.saturating_sub(3).max(1) as usize;
+    let lines = visual_lines(&input, inner_text_width).min(max_lines);
+    let height = (lines as u16 + 3).max(5).min(max_height);
+    let inner = dialog_frame(frame, area, width, height, &title, Color::Yellow);
+    let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
-    let mut input = app.input.clone();
     input.focused = true;
-    Input::new(&input)
+    TextArea::new()
         .with_border(false)
-        .render_stateful(frame, parts[0]);
-    render_hint_at(frame, parts[2], &apply_cancel_hint());
+        .wrap_mode(WrapMode::Soft)
+        .render_stateful(frame, parts[0], &mut input);
+    render_hint_at(frame, parts[1], &hint);
 }
 
 fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
@@ -681,14 +1289,40 @@ fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
             t!("confirm.unsaved").to_string(),
             unsaved_hint(),
         ),
+        ConfirmKind::Open => (
+            t!("dialog.open").to_string(),
+            t!("confirm.unsaved").to_string(),
+            unsaved_hint(),
+        ),
     };
 
-    let width = 60.min(area.width.saturating_sub(4)).max(30);
-    let inner = dialog_frame(frame, area, width, 5, &title, Color::Red);
+    let max_width = area.width.saturating_sub(4).max(24);
+    let title_width = UnicodeWidthStr::width(title.as_str());
+    let question_width = UnicodeWidthStr::width(question.as_str());
+    let hint_width = UnicodeWidthStr::width(hint.as_str());
+    let width = (title_width + 4)
+        .max(question_width + 4)
+        .max(hint_width + 4)
+        .max(24)
+        .min(max_width as usize) as u16;
+    let max_height = area.height.saturating_sub(2).max(5);
+    let inner_width = width.saturating_sub(2) as usize;
+    let question_lines = wrap_text(
+        &question,
+        inner_width.saturating_sub(1),
+        inner_width.saturating_sub(1),
+    )
+    .len() as u16;
+    let height = (question_lines + 3).max(5).min(max_height);
+    let inner = dialog_frame(frame, area, width, height, &title, Color::Red);
 
+    let question_area = Rect {
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
     frame.render_widget(
         Paragraph::new(format!(" {question}")).wrap(Wrap { trim: false }),
-        inner,
+        question_area,
     );
     render_hint_at(
         frame,
@@ -724,11 +1358,6 @@ fn unsaved_hint() -> String {
         bindings::hint(Action::Cancel),
         t!("confirm.cancel"),
     )
-}
-
-fn render_hint(frame: &mut Frame, area: Rect, text: &str) {
-    let inner = Block::bordered().inner(area);
-    render_centered_hint(frame, inner, text);
 }
 
 /// Centers a hint vertically and horizontally in a content area.
@@ -823,6 +1452,19 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>()
+    }
+
+    fn render_lines(app: &App) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
     }
 
     #[test]
@@ -980,6 +1622,228 @@ mod tests {
             app.key_state_all_langs(&translated.path),
             TranslationState::Partial
         );
+    }
+
+    #[test]
+    fn comments_are_shown_and_hidden() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.store.set_comment("about", "en", "About screen");
+        app.store.set_lang_comment("en", "EN");
+
+        let text = render(&app);
+        assert!(text.contains("About screen"));
+        assert!(text.contains("# EN"));
+
+        app.show_comments = false;
+        let text = render(&app);
+        assert!(!text.contains("About screen"));
+        assert!(!text.contains("# EN"));
+    }
+
+    #[test]
+    fn comment_dialog_is_rendered() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.mode = Mode::Comment(CommentTarget::Key {
+            key: "about".to_string(),
+            lang: "en".to_string(),
+        });
+        app.comment_input = ratatui_interact::components::TextAreaState::new("About screen");
+
+        let text = render(&app);
+        assert!(text.contains("Comment · about [en]"));
+        assert!(text.contains("About screen"));
+        assert!(text.contains("Enter apply  ·  Esc cancel"));
+        assert_no_raw_keys(&text);
+    }
+
+    #[test]
+    fn input_dialog_expands_for_long_text() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        let long = "x".repeat(80);
+        app.mode = Mode::Input(InputKind::NewKey);
+        app.input = ratatui_interact::components::InputState::new(&long);
+
+        let text = render(&app);
+        assert!(text.contains(&long), "long input is fully visible");
+    }
+
+    #[test]
+    fn comments_are_above_and_keep_panels_aligned() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.store.add_key("alpha");
+        app.store.add_key("beta");
+        app.store.add_key("gamma");
+        app.store
+            .add_key("LONGKEYSTART with many words to wrap over lines");
+        app.store.set_translation("alpha", "en", "FIRST");
+        let long = format!("SECOND {}", "word ".repeat(30)) + "ENDMARK";
+        app.store.set_translation("beta", "en", &long);
+        app.store.set_translation("gamma", "en", "THIRD");
+        app.store.set_translation(
+            "LONGKEYSTART with many words to wrap over lines",
+            "en",
+            "LONGTRANS",
+        );
+        app.store.set_comment(
+            "beta",
+            "en",
+            "COMMENTSTART important text that wraps\nCOMMENTTAIL",
+        );
+        app.rebuild_tree();
+
+        let lines = render_lines(&app);
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+
+        let beta = find("beta");
+        let second = find("SECOND");
+        let comment = find("COMMENTSTART");
+        assert!(comment < beta, "the comment is above the key");
+        assert_eq!(beta, second, "key and translation start on one line");
+
+        let end = find("ENDMARK");
+        let gamma = find("gamma");
+        let third = find("THIRD");
+        assert!(end < gamma, "a long translation gets its own lines");
+        assert_eq!(gamma, third, "the next key and translation stay aligned");
+
+        let long_key = find("LONGKEYSTART");
+        let long_translation = find("LONGTRANS");
+        assert_eq!(
+            long_key, long_translation,
+            "a wrapped key and its translation stay aligned"
+        );
+    }
+
+    #[test]
+    fn cursor_on_a_full_line_adds_one_row() {
+        let mut state = TextAreaState::new("abcd");
+        state.focused = true;
+        state.cursor_col = 4;
+        assert_eq!(visual_lines(&state, 4), 2);
+
+        state.cursor_col = 3;
+        assert_eq!(visual_lines(&state, 4), 1);
+    }
+
+    #[test]
+    fn nested_key_comments_follow_the_tree() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.store
+            .set_comment("settings.menu.title", "en", "TREE COMMENTS");
+        app.rebuild_tree();
+
+        let text = render(&app);
+        assert!(text.contains("│ # TREE"), "{text}");
+    }
+
+    #[test]
+    fn search_query_on_an_exact_line_is_not_hidden() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.focus = Panel::Languages;
+        app.search = Some(crate::app::Search::new(Panel::Languages));
+        if let Some(search) = app.search.as_mut() {
+            search.query_mut(Panel::Languages).insert_str("x");
+        }
+        app.mode = Mode::Search;
+        app.rebuild_tree();
+
+        // Compute the width after the search mode has changed the filtered rows.
+        let panels = app.panels();
+        let widths = panel_widths(&app, 100, panels);
+        let languages = panels
+            .iter()
+            .position(|panel| *panel == Panel::Languages)
+            .expect("languages panel");
+        let content_width = widths[languages].saturating_sub(2) as usize;
+        let query = "x".repeat(content_width.max(1));
+        if let Some(search) = app.search.as_mut() {
+            search.query_mut(Panel::Languages).set_text(query.clone());
+        }
+        app.rebuild_tree();
+
+        let text = render(&app);
+        assert!(text.contains(&query), "the search query is visible: {text}");
+    }
+
+    #[test]
+    fn group_comment_is_above_the_group() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.store.set_comment("settings.menu", "en", "GROUPNOTE");
+        app.rebuild_tree();
+
+        let lines = render_lines(&app);
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        let comment = find("GROUPNOTE");
+        let group = find("menu");
+        let child = find("appearance");
+        assert!(comment < group, "the comment is above the group: {lines:?}");
+        assert!(group < child, "the group is above its children");
+        assert!(
+            lines[comment].contains("│ # GROUPNOTE"),
+            "{}",
+            lines[comment]
+        );
+        assert!(
+            lines[comment].contains("│ # GROUPNOTE"),
+            "{}",
+            lines[comment]
+        );
+    }
+
+    #[test]
+    fn leftover_space_is_shared_proportionally() {
+        let widths = distribute_widths(&[10, 20, 50], 100);
+        assert_eq!(widths.iter().map(|width| *width as u32).sum::<u32>(), 100);
+        assert!(widths[0] >= 10);
+        assert!(widths[1] >= 20);
+        assert!(widths[2] >= 50);
+        assert!(widths[0] < widths[1] && widths[1] < widths[2]);
+    }
+
+    #[test]
+    fn widths_fit_a_narrow_area() {
+        let widths = distribute_widths(&[10, 20, 50], 40);
+        assert_eq!(widths.iter().map(|width| *width as u32).sum::<u32>(), 40);
+    }
+
+    #[test]
+    fn empty_language_picker_keeps_the_query_visible() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.mode = Mode::SelectLang(Picker::new(0, 0));
+        if let Mode::SelectLang(picker) = &mut app.mode {
+            picker.query.insert_str("zzz");
+        }
+
+        let text = render(&app);
+        assert!(text.contains("zzz"), "the query is visible: {text}");
+        assert!(text.contains("empty"), "the empty label is shown");
+        assert!(!text.contains("No items"));
     }
 
     /// Unreplaced rust-i18n key is returned as is: `panel.keys`.

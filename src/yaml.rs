@@ -6,6 +6,8 @@
 //! YAML 1.1 would read as something else is written in double quotes; the rest
 //! stays plain.
 
+use std::collections::BTreeMap;
+
 use hashlink::linked_hash_map::LinkedHashMap;
 use yaml_rust2::Yaml;
 
@@ -19,11 +21,52 @@ const INDICATORS: &[char] = &[
 ///
 /// An empty catalog is written as an empty file, not as `{}`.
 pub fn to_string(value: &Yaml) -> Result<String, String> {
+    to_string_commented(value, None, &BTreeMap::new())
+}
+
+/// Writes a translation tree with a file header and comments for dot paths.
+pub fn to_string_commented(
+    value: &Yaml,
+    header: Option<&str>,
+    comments: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let mut out = String::new();
+    if let Some(header) = header {
+        push_comment(&mut out, header, 0);
+        out.push('\n');
+    }
     match value {
-        Yaml::Hash(map) if !map.is_empty() => write_mapping(&mut out, map, 0)?,
+        Yaml::Hash(map) if !map.is_empty() => write_mapping(&mut out, map, 0, "", comments)?,
         Yaml::Hash(_) => {}
         other => {
+            out.push_str(&inline(other)?);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Writes one language section of a combined document.
+pub fn to_string_section(
+    code: &str,
+    value: &Yaml,
+    header: Option<&str>,
+    comments: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    if let Some(header) = header {
+        push_comment(&mut out, header, 0);
+    }
+    out.push_str(&inline(&Yaml::String(code.to_string()))?);
+    out.push(':');
+    match value {
+        Yaml::Hash(map) if !map.is_empty() => {
+            out.push('\n');
+            write_mapping(&mut out, map, 2, "", comments)?;
+        }
+        Yaml::Hash(_) => out.push_str(" {}\n"),
+        other => {
+            out.push(' ');
             out.push_str(&inline(other)?);
             out.push('\n');
         }
@@ -35,15 +78,28 @@ fn write_mapping(
     out: &mut String,
     map: &LinkedHashMap<Yaml, Yaml>,
     indent: usize,
+    prefix: &str,
+    comments: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     for (key, value) in map {
+        let path = key.as_str().map(|name| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}.{name}")
+            }
+        });
+        if let Some(comment) = path.as_deref().and_then(|path| comments.get(path)) {
+            push_comment(out, comment, indent);
+        }
         out.push_str(&" ".repeat(indent));
         out.push_str(&inline(key)?);
         out.push(':');
         match value {
             Yaml::Hash(inner) if !inner.is_empty() => {
                 out.push('\n');
-                write_mapping(out, inner, indent + 2)?;
+                let child_prefix = path.as_deref().unwrap_or(prefix);
+                write_mapping(out, inner, indent + 2, child_prefix, comments)?;
             }
             other => {
                 out.push(' ');
@@ -53,6 +109,21 @@ fn write_mapping(
         }
     }
     Ok(())
+}
+
+/// Writes comment lines with the given indentation.
+fn push_comment(out: &mut String, comment: &str, indent: usize) {
+    let pad = " ".repeat(indent);
+    for line in comment.lines() {
+        out.push_str(&pad);
+        if line.trim().is_empty() {
+            out.push_str("#\n");
+        } else {
+            out.push_str("# ");
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+    }
 }
 
 /// Converts a Yaml value to a serde_json::Value for JSON serialization of arrays/mappings.

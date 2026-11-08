@@ -2,12 +2,8 @@ panel:
   languages: Языки
   keys: Ключи
   translations: Переводы
-hint:
-  no_keys: Ключей пока нет — добавьте первый
-  no_langs: Языков пока нет — добавьте первый
-  select_key: Выберите ключ
 value:
-  empty: —
+  empty: Пусто
 sort:
   field:
     name: Имя
@@ -38,6 +34,8 @@ action:
   new_editor: новый редактор
   priority_up: выше
   priority_down: ниже
+  comment: комментарий
+  comments: комментарии
 confirm:
   unsaved: Есть несохранённые изменения.
   save: Сохранить
@@ -65,6 +63,9 @@ dialog:
   sort_panel: Панель сортировки
   language: Язык
   open_choice: Открыть
+  key_comment: Комментарий · %{key} [%{lang}]
+  lang_comment: Комментарий к языку · %{lang}
+  comment_placeholder: Текст комментария…
 search:
   title: Поиск
 error:
@@ -76,6 +77,8 @@ msg:
   empty_input: Пустой ввод
   exists: "Уже есть: %{name}"
   lang_invalid: Некорректный код языка
+  comments_unsupported: Этот формат не поддерживает комментарии
+  select_item: Сначала выберите элемент
 open:
   choice_file: Файл
   choice_folder: Папка

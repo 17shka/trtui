@@ -116,6 +116,14 @@ impl Format {
         )
     }
 
+    /// The format can store comments in the file itself.
+    pub fn supports_comments(self) -> bool {
+        matches!(
+            self,
+            Format::YamlV1 | Format::YamlV2 | Format::TomlV1 | Format::TomlV2 | Format::Fluent
+        )
+    }
+
     /// Formats whose short name contains the query (case-insensitive).
     pub fn matching(query: &str) -> Vec<Format> {
         let query = query.to_lowercase();
@@ -172,6 +180,10 @@ pub struct Store {
     pub keys: Vec<String>,
     /// key -> (language -> translation)
     pub trs: BTreeMap<String, BTreeMap<String, String>>,
+    /// language -> file (or section) comment.
+    lang_comments: BTreeMap<String, String>,
+    /// key -> (language -> comment above the key).
+    comments: BTreeMap<String, BTreeMap<String, String>>,
     /// Original YAML tree for each language. Survives saving: nesting and key order in other files are not broken.
     trees: BTreeMap<String, Yaml>,
     /// Files data was loaded from. When saving, language files that no longer exist (deleted or renamed) are removed.
@@ -200,6 +212,8 @@ impl Store {
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
+            lang_comments: BTreeMap::new(),
+            comments: BTreeMap::new(),
             trees: BTreeMap::new(),
             loaded: Vec::new(),
             is_new: true,
@@ -211,16 +225,23 @@ impl Store {
         let is_file = path.extension().is_some_and(|e| {
             e == "yml" || e == "yaml" || e == "toml" || e == "json" || e == "ftl" || e == "csv"
         });
+        let format = if is_file {
+            Format::detect(&path, false)
+        } else {
+            Format::YamlV1
+        };
         Store {
             target: Some(if is_file {
                 Target::File(path)
             } else {
                 Target::Dir(path)
             }),
-            format: Format::YamlV1,
+            format,
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
+            lang_comments: BTreeMap::new(),
+            comments: BTreeMap::new(),
             trees: BTreeMap::new(),
             loaded: Vec::new(),
             is_new: true,
@@ -239,6 +260,7 @@ impl Store {
 
     fn load_dir(dir: PathBuf, default_langs: &[String]) -> Result<Store, StoreError> {
         let mut store = Self::fresh(dir.clone(), &[]);
+        let mut format: Option<Format> = None;
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|source| StoreError::Read {
                 path: dir.clone(),
@@ -254,13 +276,15 @@ impl Store {
                 path: path.clone(),
                 source,
             })?;
-            let _ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if text.trim().is_empty() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            format.get_or_insert_with(|| Format::detect(&path, false));
+            if text.trim().is_empty() || is_comment_only(&text) {
                 // An empty language file still names a language of the catalog.
                 let lang = file_lang(&path);
                 if !store.langs.iter().any(|l| l == &lang) {
-                    store.langs.push(lang);
+                    store.langs.push(lang.clone());
                 }
+                store.apply_comments(extract_comments(&text, ext, false, &lang));
                 store.loaded.push(path);
                 continue;
             }
@@ -268,11 +292,13 @@ impl Store {
             if mapping_has_version(&mapping) {
                 // Combined file (_version: 2) inside a directory — absorb it and overwrite with per-language files on save.
                 merge_combined(&mut store, &mapping);
+                store.apply_comments(extract_comments(&text, ext, true, ""));
             } else {
                 let lang = file_lang(&path);
                 if let Yaml::Hash(mapping) = &mapping {
                     merge_per_locale(&mut store, &lang, mapping);
                 }
+                store.apply_comments(extract_comments(&text, ext, false, &lang));
             }
             store.loaded.push(path);
         }
@@ -281,7 +307,7 @@ impl Store {
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
         }
-        store.format = Format::YamlV1;
+        store.format = format.unwrap_or(Format::YamlV1);
         Ok(store)
     }
 
@@ -290,21 +316,27 @@ impl Store {
             path: path.clone(),
             source,
         })?;
-        let _ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if text.trim().is_empty() {
-            return Ok(Self::fresh(path, default_langs));
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if text.trim().is_empty() || is_comment_only(&text) {
+            let mut store = Self::fresh(path.clone(), default_langs);
+            let lang = file_lang(&path);
+            store.apply_comments(extract_comments(&text, ext, false, &lang));
+            store.format = Format::detect(&path, false);
+            return Ok(store);
         }
         let mapping = parse_value(&path, &text)?;
 
         let mut store = Self::fresh(path.clone(), &[]);
         if mapping_has_version(&mapping) {
             merge_combined(&mut store, &mapping);
+            store.apply_comments(extract_comments(&text, ext, true, ""));
         } else {
             // Single file without _version — single-language file (en.yml).
             let lang = file_lang(&path);
             if let Yaml::Hash(mapping) = &mapping {
                 merge_per_locale(&mut store, &lang, mapping);
             }
+            store.apply_comments(extract_comments(&text, ext, false, &lang));
         }
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
@@ -333,12 +365,36 @@ impl Store {
         };
         match target {
             Target::File(path) => {
+                // Fluent has no combined form: a single file holds one language.
+                if self.format == Format::Fluent
+                    && let Some(lang) = self.langs.first()
+                {
+                    return write_value(
+                        path,
+                        &self.lang_tree(lang),
+                        self.format,
+                        &WriteComments {
+                            langs: &self.lang_comments,
+                            keys: &self.comments,
+                        },
+                        Some(lang),
+                    );
+                }
                 let mut root = LinkedHashMap::new();
                 root.insert(Yaml::String("_version".to_string()), Yaml::Integer(2));
                 for lang in &self.langs {
                     root.insert(Yaml::String(lang.clone()), self.lang_tree(lang));
                 }
-                write_value(path, &Yaml::Hash(root), self.format)
+                write_value(
+                    path,
+                    &Yaml::Hash(root),
+                    self.format,
+                    &WriteComments {
+                        langs: &self.lang_comments,
+                        keys: &self.comments,
+                    },
+                    None,
+                )
             }
             Target::Dir(dir) => {
                 fs::create_dir_all(dir).map_err(|source| StoreError::CreateDir {
@@ -347,7 +403,16 @@ impl Store {
                 })?;
                 for lang in &self.langs {
                     let path = dir.join(format!("{lang}.{}", self.lang_extension(lang)));
-                    write_value(&path, &self.lang_tree(lang), self.format)?;
+                    write_value(
+                        &path,
+                        &self.lang_tree(lang),
+                        self.format,
+                        &WriteComments {
+                            langs: &self.lang_comments,
+                            keys: &self.comments,
+                        },
+                        Some(lang),
+                    )?;
                 }
                 // Language files that no longer exist are removed.
                 for path in &self.loaded {
@@ -402,6 +467,9 @@ impl Store {
         for key in &self.keys {
             match self.trs.get(key).and_then(|trs| trs.get(lang)) {
                 Some(text) => set_path(tree_map, key, text),
+                // A comment keeps its key in the file even without a translation,
+                // otherwise the comment would have nothing to attach to.
+                None if self.comment(key, lang).is_some() => set_path(tree_map, key, ""),
                 None => remove_path(tree_map, key),
             }
         }
@@ -414,6 +482,69 @@ impl Store {
             .get(lang)
             .map(String::as_str)
             .filter(|text| !text.is_empty())
+    }
+
+    /// Comment above a key in a language file.
+    pub fn comment(&self, key: &str, lang: &str) -> Option<&str> {
+        self.comments
+            .get(key)?
+            .get(lang)
+            .map(String::as_str)
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Replaces the comment of a key; an empty text removes it.
+    pub fn set_comment(&mut self, key: &str, lang: &str, text: &str) {
+        if text.is_empty() {
+            if let Some(by_lang) = self.comments.get_mut(key) {
+                by_lang.remove(lang);
+                if by_lang.is_empty() {
+                    self.comments.remove(key);
+                }
+            }
+        } else {
+            self.comments
+                .entry(key.to_string())
+                .or_default()
+                .insert(lang.to_string(), text.to_string());
+        }
+    }
+
+    /// Comment at the beginning of a language file or section.
+    pub fn lang_comment(&self, lang: &str) -> Option<&str> {
+        self.lang_comments
+            .get(lang)
+            .map(String::as_str)
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Replaces the language comment; an empty text removes it.
+    pub fn set_lang_comment(&mut self, lang: &str, text: &str) {
+        if text.is_empty() {
+            self.lang_comments.remove(lang);
+        } else {
+            self.lang_comments
+                .insert(lang.to_string(), text.to_string());
+        }
+    }
+
+    /// Adds comments read from a file to the catalog.
+    fn apply_comments(&mut self, comments: FileComments) {
+        for (lang, text) in comments.headers {
+            if !text.is_empty() {
+                self.lang_comments.entry(lang).or_insert(text);
+            }
+        }
+        for (key, by_lang) in comments.entries {
+            for (lang, text) in by_lang {
+                if !text.is_empty() {
+                    self.comments
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(lang, text);
+                }
+            }
+        }
     }
 
     /// How many keys are translated into this language.
@@ -462,11 +593,15 @@ impl Store {
         }
         let old_trs = self.trs.remove(old).unwrap_or_default();
         self.trs.insert(new.to_string(), old_trs);
+        if let Some(comment) = self.comments.remove(old) {
+            self.comments.insert(new.to_string(), comment);
+        }
     }
 
     pub fn remove_key(&mut self, key: &str) {
         self.keys.retain(|k| k != key);
         self.trs.remove(key);
+        self.comments.remove(key);
     }
 
     /// Remove all keys under a group path and their translations.
@@ -474,6 +609,9 @@ impl Store {
         let prefix = format!("{path}.");
         self.keys.retain(|k| !k.starts_with(&prefix));
         self.trs.retain(|k, _| !k.starts_with(&prefix));
+        let keep_own = self.keys.iter().any(|k| k == path);
+        self.comments
+            .retain(|k, _| (keep_own || k != path) && !k.starts_with(&prefix));
     }
 
     /// Adds a language; default translations are key texts.
@@ -503,6 +641,14 @@ impl Store {
                 translations.insert(new.to_string(), text);
             }
         }
+        for comments in self.comments.values_mut() {
+            if let Some(text) = comments.remove(old) {
+                comments.insert(new.to_string(), text);
+            }
+        }
+        if let Some(comment) = self.lang_comments.remove(old) {
+            self.lang_comments.insert(new.to_string(), comment);
+        }
         if let Some(tree) = self.trees.remove(old) {
             self.trees.insert(new.to_string(), tree);
         }
@@ -513,6 +659,11 @@ impl Store {
         for translations in self.trs.values_mut() {
             translations.remove(lang);
         }
+        self.comments.retain(|_, by_lang| {
+            by_lang.remove(lang);
+            !by_lang.is_empty()
+        });
+        self.lang_comments.remove(lang);
         self.trees.remove(lang);
     }
 
@@ -528,10 +679,373 @@ impl Store {
             .insert(lang.to_string(), value.to_string());
     }
 }
-/// Extracts comments from localization file text.
-/// Comments are lines starting with `#` that immediately precede a key.
-/// Comment symbol for the file format.
-/// Supports `#` (YAML/TOML/FTL), `//` (JSON) and block `/* */` (JSON/FTL).
+/// Comments of the whole catalog used by the writers.
+struct WriteComments<'a> {
+    /// language -> file or section comment.
+    langs: &'a BTreeMap<String, String>,
+    /// key -> language -> comment.
+    keys: &'a BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl WriteComments<'_> {
+    /// Comments of one language keyed by dot path.
+    fn for_lang(&self, lang: &str) -> BTreeMap<String, String> {
+        self.keys
+            .iter()
+            .filter_map(|(key, by_lang)| {
+                by_lang
+                    .get(lang)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| (key.clone(), text.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Comments read from one file.
+#[derive(Default)]
+struct FileComments {
+    /// language -> file or section header comment.
+    headers: BTreeMap<String, String>,
+    /// key -> language -> comment.
+    entries: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// Comment block and the node it precedes.
+struct CommentEntry {
+    path: Vec<String>,
+    text: String,
+}
+
+/// Collects comment blocks and attaches them to the following node.
+#[derive(Default)]
+struct CommentCollector {
+    entries: Vec<CommentEntry>,
+    pending: Vec<String>,
+    /// The first block of the file: it describes the file or its first section.
+    first_block: Option<String>,
+    /// A block separated from the following node by a blank line.
+    detached: Option<String>,
+    content_seen: bool,
+}
+
+impl CommentCollector {
+    /// Adds a comment line.
+    fn line(&mut self, text: &str) {
+        let text = text.trim();
+        if !text.is_empty() {
+            self.pending.push(text.to_string());
+        }
+    }
+
+    /// A blank line ends the current comment block.
+    fn blank(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let text = self.pending.join("\n");
+        self.pending.clear();
+        if !self.content_seen && self.first_block.is_none() {
+            self.first_block = Some(text);
+        } else if self.detached.is_none() {
+            self.detached = Some(text);
+        }
+    }
+
+    /// Attaches the collected comments to the node at `path`.
+    fn node(&mut self, path: &[String], combined: bool) {
+        if !self.content_seen {
+            if let Some(text) = self.first_block.take() {
+                // In a combined file the first comment belongs to the first
+                // language section; in a per-language file — to the file.
+                let path = if combined { path.to_vec() } else { Vec::new() };
+                self.entries.push(CommentEntry { path, text });
+            }
+            self.content_seen = true;
+        }
+        let mut blocks = Vec::new();
+        if let Some(text) = self.detached.take() {
+            blocks.push(text);
+        }
+        if !self.pending.is_empty() {
+            blocks.push(self.pending.join("\n"));
+            self.pending.clear();
+        }
+        if !blocks.is_empty() {
+            self.entries.push(CommentEntry {
+                path: path.to_vec(),
+                text: blocks.join("\n"),
+            });
+        }
+    }
+
+    /// Finishes parsing: a file with only comments keeps them as its header.
+    fn finish(mut self) -> Vec<CommentEntry> {
+        if !self.content_seen {
+            if self.first_block.is_none() && !self.pending.is_empty() {
+                self.first_block = Some(self.pending.join("\n"));
+                self.pending.clear();
+            }
+            if let Some(text) = self.first_block.take() {
+                self.entries.push(CommentEntry {
+                    path: Vec::new(),
+                    text,
+                });
+            }
+        }
+        self.entries
+    }
+}
+
+/// Reads comments from localization file text.
+///
+/// `combined` tells whether top-level keys are languages. Comment support is
+/// format-specific: JSON and CSV return nothing, since they cannot hold comments.
+fn extract_comments(text: &str, ext: &str, combined: bool, lang: &str) -> FileComments {
+    let entries = match ext {
+        "toml" => toml_comments(text, combined),
+        "ftl" => flat_comments(text, combined),
+        "yml" | "yaml" => yaml_comments(text, combined),
+        _ => return FileComments::default(),
+    };
+    let mut comments = FileComments::default();
+    for entry in entries {
+        if entry.path.is_empty() {
+            if !combined {
+                comments.headers.insert(lang.to_string(), entry.text);
+            }
+            continue;
+        }
+        let (code, path) = if combined {
+            let mut parts = entry.path;
+            let code = parts.remove(0);
+            (code, parts)
+        } else {
+            (lang.to_string(), entry.path)
+        };
+        if combined && code == "_version" {
+            continue;
+        }
+        if path.is_empty() {
+            comments.headers.insert(code, entry.text);
+        } else {
+            comments
+                .entries
+                .entry(path.join("."))
+                .or_default()
+                .insert(code, entry.text);
+        }
+    }
+    comments
+}
+
+/// Comments of YAML text, following the indentation of keys.
+fn yaml_comments(text: &str, combined: bool) -> Vec<CommentEntry> {
+    let mut collector = CommentCollector::default();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut block_indent: Option<usize> = None;
+
+    for raw in text.lines() {
+        if let Some(base) = block_indent {
+            let indent = raw.len() - raw.trim_start().len();
+            if raw.trim().is_empty() || indent > base {
+                continue;
+            }
+            block_indent = None;
+        }
+        let line = raw.trim_start();
+        let indent = raw.len() - line.len();
+        if line.is_empty() {
+            collector.blank();
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            collector.line(comment);
+            continue;
+        }
+        if line == "---" || line == "..." || line.starts_with('-') {
+            collector.blank();
+            continue;
+        }
+        let Some((raw_key, rest)) = yaml_key(line) else {
+            collector.blank();
+            continue;
+        };
+        let key = unquote_key(raw_key);
+        if key.is_empty() {
+            collector.blank();
+            continue;
+        }
+        while stack.last().is_some_and(|(level, _)| *level >= indent) {
+            stack.pop();
+        }
+        let mut path: Vec<String> = stack.iter().map(|(_, key)| key.clone()).collect();
+        path.push(key.clone());
+        collector.node(&path, combined);
+        stack.push((indent, key));
+        if rest.trim_start().starts_with(['|', '>']) {
+            block_indent = Some(indent);
+        }
+    }
+    collector.finish()
+}
+
+/// Comments of TOML text: sections and `key = value` lines.
+fn toml_comments(text: &str, combined: bool) -> Vec<CommentEntry> {
+    let mut collector = CommentCollector::default();
+    let mut section: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            collector.blank();
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            collector.line(comment);
+            continue;
+        }
+        if let Some(path) = toml_header(line) {
+            collector.node(&path, combined);
+            section = path;
+            continue;
+        }
+        if let Some(eq) = find_unquoted(line, '=') {
+            let key = unquote_key(&line[..eq]);
+            if key.is_empty() {
+                collector.blank();
+            } else {
+                let mut path = section.clone();
+                path.push(key);
+                collector.node(&path, combined);
+            }
+            continue;
+        }
+        collector.blank();
+    }
+    collector.finish()
+}
+
+/// Comments of flat `key = value` text (Fluent).
+fn flat_comments(text: &str, combined: bool) -> Vec<CommentEntry> {
+    let mut collector = CommentCollector::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            collector.blank();
+        } else if let Some(comment) = line.strip_prefix('#') {
+            collector.line(comment);
+        } else if let Some(eq) = find_unquoted(line, '=') {
+            let key = unquote_key(&line[..eq]);
+            if key.is_empty() {
+                collector.blank();
+            } else {
+                collector.node(&[key], combined);
+            }
+        } else {
+            collector.blank();
+        }
+    }
+    collector.finish()
+}
+
+/// TOML section header path.
+fn toml_header(line: &str) -> Option<Vec<String>> {
+    let inner = if let Some(rest) = line.strip_prefix("[[") {
+        rest.strip_suffix("]]")?
+    } else {
+        let rest = line.strip_prefix('[')?;
+        rest.strip_suffix(']')?
+    };
+    let parts = split_dotted(inner.trim());
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Position of a character outside quotes.
+fn find_unquoted(text: &str, needle: char) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == needle => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Splits a dotted path into segments, keeping quoted dots intact.
+fn split_dotted(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) => {
+                current.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch == '.' => {
+                parts.push(unquote_key(&current));
+                current.clear();
+            }
+            None => current.push(ch),
+        }
+    }
+    parts.push(unquote_key(&current));
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
+/// Removes matching single or double quotes around a key.
+fn unquote_key(text: &str) -> String {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return text[1..text.len() - 1].to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// A YAML line split into a key and the rest after the colon.
+fn yaml_key(line: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == ':' => return Some((&line[..i], &line[i + 1..])),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The file contains no data lines, only comments.
+fn is_comment_only(text: &str) -> bool {
+    text.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty()
+            || line == "---"
+            || line == "..."
+            || line.starts_with('#')
+            || line.starts_with("//")
+            || line.starts_with("/*")
+    })
+}
+
 /// Reads localization file into YAML tree.
 fn parse_value(path: &Path, text: &str) -> Result<Yaml, StoreError> {
     let value = match path.extension().and_then(|e| e.to_str()) {
@@ -575,7 +1089,15 @@ fn parse_value(path: &Path, text: &str) -> Result<Yaml, StoreError> {
 }
 
 /// Writes tree in the required format.
-fn write_value(path: &Path, value: &Yaml, format: Format) -> Result<(), StoreError> {
+///
+/// `lang` is set for a per-language file and omitted for a combined file.
+fn write_value(
+    path: &Path,
+    value: &Yaml,
+    format: Format,
+    comments: &WriteComments,
+    lang: Option<&str>,
+) -> Result<(), StoreError> {
     let text = match format {
         Format::JsonV1 | Format::JsonV2 => {
             let json = yaml_to_json(value);
@@ -587,38 +1109,164 @@ fn write_value(path: &Path, value: &Yaml, format: Format) -> Result<(), StoreErr
         Format::TomlV1 | Format::TomlV2 => {
             let json = yaml_to_json(value);
             let toml = json_to_toml(&json);
-            toml::to_string_pretty(&toml).map_err(|e| StoreError::Parse {
+            let text = toml::to_string_pretty(&toml).map_err(|e| StoreError::Parse {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
-            })?
+            })?;
+            toml_with_comments(&text, comments, lang)
         }
-        Format::Fluent => {
-            // value — Mapping {key: translation} for one language.
-            match value {
-                Yaml::Hash(map) => {
-                    let mut flat = Vec::new();
-                    collect_strings(map, "", &mut flat);
-                    flat.iter()
-                        .map(|(k, v)| format!("{} = {}", k, v))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-                _ => String::new(),
-            }
-        }
+        Format::Fluent => fluent_text(value, comments, lang),
         Format::Csv => {
             // value — Mapping {language: {key: translation}} for all languages.
             write_csv(value)
         }
-        _ => yaml::to_string(value).map_err(|reason| StoreError::Parse {
-            path: path.to_path_buf(),
-            reason,
-        })?,
+        _ => match lang {
+            Some(lang) => {
+                let keys = comments.for_lang(lang);
+                let header = comments.langs.get(lang).map(String::as_str);
+                yaml::to_string_commented(value, header, &keys).map_err(|reason| {
+                    StoreError::Parse {
+                        path: path.to_path_buf(),
+                        reason,
+                    }
+                })?
+            }
+            None => yaml_combined(value, comments, path)?,
+        },
     };
     fs::write(path, text).map_err(|source| StoreError::Write {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Combined YAML file: a language per top-level key.
+fn yaml_combined(
+    value: &Yaml,
+    comments: &WriteComments,
+    path: &Path,
+) -> Result<String, StoreError> {
+    let Yaml::Hash(root) = value else {
+        return yaml::to_string(value).map_err(|reason| StoreError::Parse {
+            path: path.to_path_buf(),
+            reason,
+        });
+    };
+    let mut text = String::from("_version: 2\n");
+    for (key, tree) in root {
+        let Some(code) = key.as_str() else {
+            continue;
+        };
+        if code == "_version" {
+            continue;
+        }
+        let keys = comments.for_lang(code);
+        let header = comments.langs.get(code).map(String::as_str);
+        let section = yaml::to_string_section(code, tree, header, &keys).map_err(|reason| {
+            StoreError::Parse {
+                path: path.to_path_buf(),
+                reason,
+            }
+        })?;
+        text.push_str(&section);
+    }
+    Ok(text)
+}
+
+/// Fluent file: flat `key = value` lines with comments.
+fn fluent_text(value: &Yaml, comments: &WriteComments, lang: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(header) = lang.and_then(|lang| comments.langs.get(lang)) {
+        push_comment(&mut out, header, 0);
+        out.push('\n');
+    }
+    let keys = lang.map(|lang| comments.for_lang(lang)).unwrap_or_default();
+    if let Yaml::Hash(map) = value {
+        let mut flat = Vec::new();
+        collect_strings(map, "", &mut flat);
+        for (key, text) in flat {
+            if let Some(comment) = keys.get(&key) {
+                push_comment(&mut out, comment, 0);
+            }
+            out.push_str(&format!("{key} = {text}\n"));
+        }
+    }
+    out
+}
+
+/// Inserts comments into TOML text produced by the serializer.
+fn toml_with_comments(text: &str, comments: &WriteComments, lang: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(header) = lang.and_then(|lang| comments.langs.get(lang)) {
+        push_comment(&mut out, header, 0);
+        out.push('\n');
+    }
+    let mut section: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let parsed = if let Some(path) = toml_header(trimmed) {
+            let scope = comment_scope(&path, lang);
+            section = path;
+            scope
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            find_unquoted(trimmed, '=').and_then(|eq| {
+                let key = unquote_key(&trimmed[..eq]);
+                let mut path = section.clone();
+                path.push(key);
+                comment_scope(&path, lang)
+            })
+        } else {
+            None
+        };
+        if let Some((code, key)) = parsed {
+            let comment = if key.is_empty() {
+                comments.langs.get(&code)
+            } else {
+                comments
+                    .keys
+                    .get(&key)
+                    .and_then(|by_lang| by_lang.get(&code))
+            };
+            if let Some(comment) = comment {
+                push_comment(&mut out, comment, 0);
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Language and key path of a TOML node.
+///
+/// For a combined file the first segment of the path is the language. An empty
+/// key means a language/section header comment.
+fn comment_scope(path: &[String], lang: Option<&str>) -> Option<(String, String)> {
+    let mut parts = path.to_vec();
+    if let Some(lang) = lang {
+        return Some((lang.to_string(), parts.join(".")));
+    }
+    let code = parts.first()?.clone();
+    if code == "_version" {
+        return None;
+    }
+    parts.remove(0);
+    Some((code, parts.join(".")))
+}
+
+/// Writes comment lines with the given indentation.
+fn push_comment(out: &mut String, comment: &str, indent: usize) {
+    let pad = " ".repeat(indent);
+    for line in comment.lines() {
+        out.push_str(&pad);
+        if line.trim().is_empty() {
+            out.push_str("#\n");
+        } else {
+            out.push_str("# ");
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+    }
 }
 
 /// Writes Mapping {language: {key: translation}} to CSV:
@@ -1260,5 +1908,226 @@ mod tests {
         let store = Store::load(dir, &[]).unwrap();
         assert_eq!(store.langs, vec!["ru".to_string()]);
         assert_eq!(store.translation("hello", "ru"), Some("Привет"));
+    }
+
+    #[test]
+    fn per_language_comments_roundtrip() {
+        let dir = temp_dir("trtui_test_comments_dir");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("en.yml"),
+            "# English\n\napp:\n  # Title of the app\n  title: Hello\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ru.yml"),
+            "# Русский\n\napp:\n  # Заголовок\n  title: Привет\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.comment("app.title", "en"), Some("Title of the app"));
+        assert_eq!(store.comment("app.title", "ru"), Some("Заголовок"));
+
+        store.set_lang_comment("en", "English header");
+        store.set_comment("app.title", "en", "Changed\nsecond line");
+        store.save().unwrap();
+
+        let en = fs::read_to_string(dir.join("en.yml")).unwrap();
+        assert!(en.starts_with("# English header\n"), "{en}");
+        assert!(en.contains("  # Changed\n  # second line\n"), "{en}");
+
+        let mut loaded = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(loaded.lang_comment("en"), Some("English header"));
+        assert_eq!(
+            loaded.comment("app.title", "en"),
+            Some("Changed\nsecond line")
+        );
+        assert_eq!(loaded.comment("app.title", "ru"), Some("Заголовок"));
+
+        loaded.set_comment("app.title", "en", "");
+        loaded.save().unwrap();
+        let en = fs::read_to_string(dir.join("en.yml")).unwrap();
+        assert!(!en.contains("Changed"), "{en}");
+    }
+
+    #[test]
+    fn combined_comments_roundtrip() {
+        let dir = temp_dir("trtui_test_comments_combined");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.yml");
+        fs::write(
+            &path,
+            "_version: 2\n# English\nen:\n  # Greeting\n  hello: Hello\n# Русский\nru:\n  hello: Привет\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(path.clone(), &[]).unwrap();
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.lang_comment("ru"), Some("Русский"));
+        assert_eq!(store.comment("hello", "en"), Some("Greeting"));
+
+        store.set_comment("hello", "ru", "Приветствие");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Приветствие"), "{text}");
+        let loaded = Store::load(path, &[]).unwrap();
+        assert_eq!(loaded.comment("hello", "ru"), Some("Приветствие"));
+    }
+
+    #[test]
+    fn toml_comments_roundtrip() {
+        let dir = temp_dir("trtui_test_comments_toml");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("en.toml"),
+            "# English\n\n[app]\n# Title\ntitle = \"Hello\"\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.format, Format::TomlV1);
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.comment("app.title", "en"), Some("Title"));
+
+        store.set_comment("app.title", "en", "New title");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(dir.join("en.toml")).unwrap();
+        assert!(text.contains("# New title"), "{text}");
+        let loaded = Store::load(dir, &[]).unwrap();
+        assert_eq!(loaded.comment("app.title", "en"), Some("New title"));
+    }
+
+    #[test]
+    fn json_format_has_no_comments() {
+        let dir = temp_dir("trtui_test_comments_json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.json"), "{\n  \"hello\": \"Hello\"\n}\n").unwrap();
+
+        let store = Store::load(dir, &[]).unwrap();
+        assert_eq!(store.format, Format::JsonV1);
+        assert!(!store.format.supports_comments());
+        assert!(store.comment("hello", "en").is_none());
+    }
+
+    #[test]
+    fn new_file_format_follows_its_extension() {
+        let dir = temp_dir("trtui_test_comments_new_file");
+        let store = Store::fresh(dir.join("locales.json"), &["en".to_string()]);
+        assert_eq!(store.format, Format::JsonV1);
+        assert!(!store.format.supports_comments());
+    }
+
+    #[test]
+    fn comment_keeps_key_without_translation() {
+        let dir = temp_dir("trtui_test_comments_untranslated");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.yml"), "hello: Hello\n").unwrap();
+        fs::write(dir.join("ru.yml"), "").unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.translation("hello", "ru"), None);
+        store.set_comment("hello", "ru", "Приветствие");
+        store.save().unwrap();
+
+        let ru = fs::read_to_string(dir.join("ru.yml")).unwrap();
+        assert!(ru.contains("hello:"), "{ru}");
+        assert!(ru.contains("# Приветствие"), "{ru}");
+
+        let loaded = Store::load(dir, &[]).unwrap();
+        assert_eq!(loaded.translation("hello", "ru"), None);
+        assert_eq!(loaded.comment("hello", "ru"), Some("Приветствие"));
+    }
+
+    #[test]
+    fn combined_toml_comments_roundtrip() {
+        let dir = temp_dir("trtui_test_comments_toml_combined");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.toml");
+        fs::write(
+            &path,
+            "_version = 2\n# English\n[en]\n# Greeting\nhello = \"Hello\"\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(path.clone(), &[]).unwrap();
+        assert_eq!(store.format, Format::TomlV2);
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.comment("hello", "en"), Some("Greeting"));
+
+        store.set_lang_comment("en", "English header");
+        store.set_comment("hello", "en", "Hello text");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# English header"), "{text}");
+        assert!(text.contains("# Hello text"), "{text}");
+
+        let loaded = Store::load(path, &[]).unwrap();
+        assert_eq!(loaded.lang_comment("en"), Some("English header"));
+        assert_eq!(loaded.comment("hello", "en"), Some("Hello text"));
+    }
+
+    #[test]
+    fn comment_only_file_keeps_its_language() {
+        let dir = temp_dir("trtui_test_comments_only");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.yml"), "# English translations\n").unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.langs, vec!["en".to_string()]);
+        assert_eq!(store.lang_comment("en"), Some("English translations"));
+
+        store.set_lang_comment("en", "Changed header");
+        store.save().unwrap();
+        let loaded = Store::load(dir, &[]).unwrap();
+        assert_eq!(loaded.lang_comment("en"), Some("Changed header"));
+    }
+
+    #[test]
+    fn fluent_comments_roundtrip() {
+        let dir = temp_dir("trtui_test_comments_ftl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("en.ftl"),
+            "# English\n\nhello = Hello\n# Greeting\ngreet = Hi\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.format, Format::Fluent);
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.comment("greet", "en"), Some("Greeting"));
+
+        store.set_comment("greet", "en", "Changed greeting");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(dir.join("en.ftl")).unwrap();
+        assert!(text.contains("# Changed greeting"), "{text}");
+        let loaded = Store::load(dir, &[]).unwrap();
+        assert_eq!(loaded.comment("greet", "en"), Some("Changed greeting"));
+    }
+
+    #[test]
+    fn single_fluent_file_is_saved_as_one_language() {
+        let dir = temp_dir("trtui_test_comments_ftl_single");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("en.ftl");
+        fs::write(&path, "# English\nhello = Hello\n").unwrap();
+
+        let mut store = Store::load(path.clone(), &[]).unwrap();
+        assert_eq!(store.langs, vec!["en".to_string()]);
+        store.set_comment("hello", "en", "Greeting");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("_version"), "{text}");
+        assert!(!text.contains("en."), "{text}");
+        assert!(text.contains("# Greeting"), "{text}");
+        let loaded = Store::load(path, &[]).unwrap();
+        assert_eq!(loaded.comment("hello", "en"), Some("Greeting"));
     }
 }

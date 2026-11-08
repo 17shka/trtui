@@ -64,6 +64,12 @@ pub enum Action {
     Cancel,
     /// Sort settings panel.
     SortPanel,
+    /// Edit the comment of the selected item.
+    Comment,
+    /// Show or hide comments.
+    ToggleComments,
+    /// Confirm comment editing.
+    CommentApply,
 }
 
 /// Key combination: a key code with the modifiers that must be held.
@@ -114,6 +120,9 @@ const BINDINGS: &[(Action, &[Chord])] = &[
     (Action::OrderDown, &[plain(KeyCode::Right)]),
     (Action::ToggleOrder, &[plain(KeyCode::Char('v'))]),
     (Action::SortPanel, &[plain(KeyCode::Char('t'))]),
+    (Action::Comment, &[plain(KeyCode::Char('c'))]),
+    (Action::ToggleComments, &[ctrl(KeyCode::Char('c'))]),
+    (Action::CommentApply, &[plain(KeyCode::Enter)]),
     (Action::Save, &[plain(KeyCode::Char('s'))]),
     (Action::Open, &[plain(KeyCode::Char('o'))]),
     (Action::Search, &[plain(KeyCode::Char('f'))]),

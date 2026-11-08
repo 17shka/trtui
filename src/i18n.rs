@@ -68,6 +68,9 @@ pub fn action_label(action: Action) -> String {
         Action::No => t!("action.no"),
         Action::Cancel => t!("action.cancel"),
         Action::SortPanel => t!("action.sort_panel"),
+        Action::Comment => t!("action.comment"),
+        Action::ToggleComments => t!("action.comments"),
+        Action::CommentApply => t!("action.apply"),
     };
     key.to_string()
 }

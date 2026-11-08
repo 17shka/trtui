@@ -2,12 +2,8 @@ panel:
   languages: Languages
   keys: Keys
   translations: Translations
-hint:
-  no_keys: No keys yet — add the first one
-  no_langs: No languages yet — add the first one
-  select_key: Select a key
 value:
-  empty: —
+  empty: empty
 sort:
   field:
     name: Name
@@ -33,12 +29,13 @@ action:
   cancel: cancel
   close: close
   "yes": "yes"
-  #
-  "no": "no" 
+  "no": "no"
   language: language
   new_editor: new editor
   priority_up: higher
   priority_down: lower
+  comment: comment
+  comments: comments
 confirm:
   unsaved: There are unsaved changes.
   save: Save
@@ -66,6 +63,9 @@ dialog:
   sort_panel: Sort panel
   language: Language
   open_choice: Open
+  key_comment: Comment · %{key} [%{lang}]
+  lang_comment: Language comment · %{lang}
+  comment_placeholder: Comment text…
 search:
   title: Search
 error:
@@ -77,6 +77,8 @@ msg:
   empty_input: Empty input
   exists: "Already exists: %{name}"
   lang_invalid: Invalid language code
+  comments_unsupported: This format does not support comments
+  select_item: Select an item first
 open:
   choice_file: File
   choice_folder: Folder

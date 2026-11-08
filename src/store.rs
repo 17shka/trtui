@@ -83,15 +83,60 @@ pub enum Format {
 }
 
 impl Format {
-    /// File extension for the format.
-    pub fn extension(self) -> &'static str {
+    /// File extensions the format is recognised by and written to.
+    pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Format::YamlV1 | Format::YamlV2 => "yml",
-            Format::TomlV1 | Format::TomlV2 => "toml",
-            Format::JsonV1 | Format::JsonV2 => "json",
-            Format::Fluent => "ftl",
-            Format::Csv => "csv",
+            Format::YamlV1 | Format::YamlV2 => &["yml", "yaml"],
+            Format::TomlV1 | Format::TomlV2 => &["toml"],
+            Format::JsonV1 | Format::JsonV2 => &["json"],
+            Format::Fluent => &["ftl"],
+            Format::Csv => &["csv"],
         }
+    }
+
+    /// Extension used when the format writes a new file.
+    pub fn extension(self) -> &'static str {
+        self.extensions()[0]
+    }
+
+    /// Extensions of every format without duplicates, for file dialog filters.
+    pub fn all_extensions() -> Vec<&'static str> {
+        let mut extensions = Vec::new();
+        for format in Format::VARIANTS {
+            for extension in format.extensions() {
+                if !extensions.contains(extension) {
+                    extensions.push(*extension);
+                }
+            }
+        }
+        extensions
+    }
+
+    /// Format by file extension; `combined` selects the single-file variant.
+    /// Formats without a combined form ignore it.
+    pub fn from_extension(ext: &str, combined: bool) -> Option<Format> {
+        let mut fallback = None;
+        for format in Format::VARIANTS {
+            if !format
+                .extensions()
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+            {
+                continue;
+            }
+            if format.is_combined() == combined {
+                return Some(*format);
+            }
+            fallback.get_or_insert(*format);
+        }
+        fallback
+    }
+
+    /// Format by file extension alone, without opening the file.
+    pub fn from_path(path: &Path) -> Option<Format> {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| Format::from_extension(ext, false))
     }
 
     /// Short name for display in the first column of the formats table.
@@ -110,18 +155,20 @@ impl Format {
 
     /// Single file with all languages or directory with per-language files.
     pub fn is_combined(self) -> bool {
-        matches!(
-            self,
-            Format::YamlV2 | Format::TomlV2 | Format::JsonV2 | Format::Csv
-        )
+        match self {
+            Format::YamlV2 | Format::TomlV2 | Format::JsonV2 | Format::Csv => true,
+            Format::YamlV1 | Format::TomlV1 | Format::JsonV1 | Format::Fluent => false,
+        }
     }
 
     /// The format can store comments in the file itself.
     pub fn supports_comments(self) -> bool {
-        matches!(
-            self,
-            Format::YamlV1 | Format::YamlV2 | Format::TomlV1 | Format::TomlV2 | Format::Fluent
-        )
+        match self {
+            Format::YamlV1 | Format::YamlV2 | Format::TomlV1 | Format::TomlV2 | Format::Fluent => {
+                true
+            }
+            Format::JsonV1 | Format::JsonV2 | Format::Csv => false,
+        }
     }
 
     /// Formats whose short name contains the query (case-insensitive).
@@ -136,21 +183,14 @@ impl Format {
 
     /// Format from path extension and presence of `_version`.
     pub fn detect(path: &Path, combined: bool) -> Format {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("yml")
-            .to_ascii_lowercase();
-        match (ext.as_str(), combined) {
-            ("toml", false) => Format::TomlV1,
-            ("toml", true) => Format::TomlV2,
-            ("json", false) => Format::JsonV1,
-            ("json", true) => Format::JsonV2,
-            ("ftl", _) => Format::Fluent,
-            ("csv", _) => Format::Csv,
-            (_, true) => Format::YamlV2,
-            (_, false) => Format::YamlV1,
-        }
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .and_then(|ext| Format::from_extension(ext, combined))
+            .unwrap_or(if combined {
+                Format::YamlV2
+            } else {
+                Format::YamlV1
+            })
     }
 }
 
@@ -222,21 +262,14 @@ impl Store {
 
     /// New catalog at the specified path.
     pub fn fresh(path: PathBuf, langs: &[String]) -> Store {
-        let is_file = path.extension().is_some_and(|e| {
-            e == "yml" || e == "yaml" || e == "toml" || e == "json" || e == "ftl" || e == "csv"
-        });
-        let format = if is_file {
-            Format::detect(&path, false)
-        } else {
-            Format::YamlV1
-        };
+        let detected = Format::from_path(&path);
         Store {
-            target: Some(if is_file {
+            target: Some(if detected.is_some() {
                 Target::File(path)
             } else {
                 Target::Dir(path)
             }),
-            format,
+            format: detected.unwrap_or(Format::YamlV1),
             langs: langs.to_vec(),
             keys: Vec::new(),
             trs: BTreeMap::new(),
@@ -267,7 +300,7 @@ impl Store {
                 source,
             })?
             .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && is_locale_file(p))
+            .filter(|p| p.is_file() && Format::from_path(p).is_some())
             .collect();
         files.sort();
 
@@ -276,7 +309,7 @@ impl Store {
                 path: path.clone(),
                 source,
             })?;
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let file_format = Format::from_path(&path).unwrap_or(Format::YamlV1);
             format.get_or_insert_with(|| Format::detect(&path, false));
             if text.trim().is_empty() || is_comment_only(&text) {
                 // An empty language file still names a language of the catalog.
@@ -284,7 +317,7 @@ impl Store {
                 if !store.langs.iter().any(|l| l == &lang) {
                     store.langs.push(lang.clone());
                 }
-                store.apply_comments(extract_comments(&text, ext, false, &lang));
+                store.apply_comments(extract_comments(&text, file_format, false, &lang));
                 store.loaded.push(path);
                 continue;
             }
@@ -292,13 +325,13 @@ impl Store {
             if mapping_has_version(&mapping) {
                 // Combined file (_version: 2) inside a directory — absorb it and overwrite with per-language files on save.
                 merge_combined(&mut store, &mapping);
-                store.apply_comments(extract_comments(&text, ext, true, ""));
+                store.apply_comments(extract_comments(&text, file_format, true, ""));
             } else {
                 let lang = file_lang(&path);
                 if let Yaml::Hash(mapping) = &mapping {
                     merge_per_locale(&mut store, &lang, mapping);
                 }
-                store.apply_comments(extract_comments(&text, ext, false, &lang));
+                store.apply_comments(extract_comments(&text, file_format, false, &lang));
             }
             store.loaded.push(path);
         }
@@ -316,11 +349,11 @@ impl Store {
             path: path.clone(),
             source,
         })?;
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let file_format = Format::from_path(&path).unwrap_or(Format::YamlV1);
         if text.trim().is_empty() || is_comment_only(&text) {
             let mut store = Self::fresh(path.clone(), default_langs);
             let lang = file_lang(&path);
-            store.apply_comments(extract_comments(&text, ext, false, &lang));
+            store.apply_comments(extract_comments(&text, file_format, false, &lang));
             store.format = Format::detect(&path, false);
             return Ok(store);
         }
@@ -329,14 +362,14 @@ impl Store {
         let mut store = Self::fresh(path.clone(), &[]);
         if mapping_has_version(&mapping) {
             merge_combined(&mut store, &mapping);
-            store.apply_comments(extract_comments(&text, ext, true, ""));
+            store.apply_comments(extract_comments(&text, file_format, true, ""));
         } else {
             // Single file without _version — single-language file (en.yml).
             let lang = file_lang(&path);
             if let Yaml::Hash(mapping) = &mapping {
                 merge_per_locale(&mut store, &lang, mapping);
             }
-            store.apply_comments(extract_comments(&text, ext, false, &lang));
+            store.apply_comments(extract_comments(&text, file_format, false, &lang));
         }
         if store.langs.is_empty() {
             store.langs = default_langs.to_vec();
@@ -801,12 +834,12 @@ impl CommentCollector {
 ///
 /// `combined` tells whether top-level keys are languages. Comment support is
 /// format-specific: JSON and CSV return nothing, since they cannot hold comments.
-fn extract_comments(text: &str, ext: &str, combined: bool, lang: &str) -> FileComments {
-    let entries = match ext {
-        "toml" => toml_comments(text, combined),
-        "ftl" => flat_comments(text, combined),
-        "yml" | "yaml" => yaml_comments(text, combined),
-        _ => return FileComments::default(),
+fn extract_comments(text: &str, format: Format, combined: bool, lang: &str) -> FileComments {
+    let entries = match format {
+        Format::TomlV1 | Format::TomlV2 => toml_comments(text, combined),
+        Format::Fluent => flat_comments(text, combined),
+        Format::YamlV1 | Format::YamlV2 => yaml_comments(text, combined),
+        Format::JsonV1 | Format::JsonV2 | Format::Csv => return FileComments::default(),
     };
     let mut comments = FileComments::default();
     for entry in entries {
@@ -1048,22 +1081,23 @@ fn is_comment_only(text: &str) -> bool {
 
 /// Reads localization file into YAML tree.
 fn parse_value(path: &Path, text: &str) -> Result<Yaml, StoreError> {
-    let value = match path.extension().and_then(|e| e.to_str()) {
-        Some("json") => serde_json::from_str::<serde_json::Value>(text)
+    let format = Format::from_path(path).unwrap_or(Format::YamlV1);
+    let value = match format {
+        Format::JsonV1 | Format::JsonV2 => serde_json::from_str::<serde_json::Value>(text)
             .map(|value| json_to_yaml(&value))
             .map_err(|e| StoreError::Parse {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
             })?,
-        Some("toml") => toml::from_str::<toml::Value>(text)
+        Format::TomlV1 | Format::TomlV2 => toml::from_str::<toml::Value>(text)
             .map(|value| toml_to_yaml(&value))
             .map_err(|e| StoreError::Parse {
                 path: path.to_path_buf(),
                 reason: e.to_string(),
             })?,
-        Some("ftl") => parse_ftl(text)?,
-        Some("csv") => parse_csv(text)?,
-        _ => {
+        Format::Fluent => parse_ftl(text)?,
+        Format::Csv => parse_csv(text)?,
+        Format::YamlV1 | Format::YamlV2 => {
             let docs =
                 yaml_rust2::YamlLoader::load_from_str(text).map_err(|e| StoreError::Parse {
                     path: path.to_path_buf(),
@@ -1486,14 +1520,6 @@ fn toml_to_yaml(value: &toml::Value) -> Yaml {
     }
 }
 
-fn is_locale_file(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("yml") | Some("yaml") | Some("toml") | Some("json") | Some("ftl") | Some("csv")
-    )
-}
-
-/// Language code from file name: `en.yml` → `en`.
 fn file_lang(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -2011,6 +2037,21 @@ mod tests {
         assert_eq!(store.format, Format::JsonV1);
         assert!(!store.format.supports_comments());
         assert!(store.comment("hello", "en").is_none());
+    }
+
+    #[test]
+    fn format_extension_table_is_the_single_source_of_truth() {
+        assert_eq!(Format::from_extension("yaml", false), Some(Format::YamlV1));
+        assert_eq!(Format::from_extension("YML", true), Some(Format::YamlV2));
+        assert_eq!(Format::from_extension("toml", true), Some(Format::TomlV2));
+        assert_eq!(Format::from_extension("csv", false), Some(Format::Csv));
+        assert_eq!(Format::from_extension("ftl", true), Some(Format::Fluent));
+        assert_eq!(Format::from_extension("ini", false), None);
+
+        assert_eq!(
+            Format::all_extensions(),
+            vec!["yml", "yaml", "toml", "json", "ftl", "csv"]
+        );
     }
 
     #[test]

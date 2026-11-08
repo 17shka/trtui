@@ -18,7 +18,7 @@ unicode-width = "0.2"
 sys-locale = "0.3"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2" # enum-error
-rfd = "0.17" # select window
+rfd = "0.18" # select window
 
 
 [profile.release]

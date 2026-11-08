@@ -20,7 +20,7 @@ action:
   collapse: свернуть группу
   collapse_all: свернуть группы
   panel_order: порядок панелей
-  sort_panel: панель сортировки
+  sort_panel: сортировка
   search: поиск
   save: сохранить
   open: открыть
@@ -60,7 +60,7 @@ dialog:
   filter_locale: Файлы локализации
   filter_all: Все файлы
   format: Формат
-  sort_panel: Панель сортировки
+  sort_panel: Сортировка
   language: Язык
   open_choice: Открыть
   key_comment: Комментарий · %{key} [%{lang}]

@@ -3,15 +3,14 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crossterm::event::{
-    self, DisableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::DefaultTerminal;
 use ratatui_interact::components::{InputState, ListPickerState, TextAreaState};
 use rust_i18n::{set_locale, t};
 use strum::IntoEnumIterator;
 
 use crate::bindings::{self, Action};
+use crate::dialog;
 use crate::i18n;
 use crate::store::{Format, Store, StoreError};
 use crate::tree::{KeyTree, SortConfig, SortField};
@@ -824,11 +823,14 @@ pub fn run(
     let mut app = App::new(path, &default_langs, ui_locales, ui_lang);
     while !app.quit {
         terminal.draw(|frame| ui::draw(frame, &app))?;
-        // System file dialog: terminal is temporarily disabled.
+
+        // The system dialog is modal and blocking: the terminal is released for
+        // its lifetime and re-initialized afterwards.
         if let Some(action) = app.native.take() {
             terminal = native_dialog(terminal, action, &mut app)?;
             continue;
         }
+
         if event::poll(Duration::from_millis(250))?
             && let event = event::read()?
             && let Event::Key(key) = event
@@ -840,23 +842,21 @@ pub fn run(
     Ok(())
 }
 
-/// System file dialog: terminal is temporarily disabled.
+/// System file dialog: the terminal is temporarily released while it is open.
 fn native_dialog(
     _terminal: DefaultTerminal,
     action: NativeAction,
     app: &mut App,
 ) -> io::Result<DefaultTerminal> {
     ratatui::restore();
-    let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-    let path = match action {
-        NativeAction::OpenFile => open_file_dialog(),
-        NativeAction::OpenFolder => open_folder_dialog(),
-        NativeAction::Save(_) => rfd::FileDialog::new()
-            .set_title(t!("dialog.save_as"))
-            .set_file_name("locales")
-            .save_file(),
-    };
+    let path = dialog::pick(action);
     let terminal = ratatui::init();
+    apply_dialog_result(app, action, path);
+    Ok(terminal)
+}
+
+/// Applies the path chosen in a system dialog.
+fn apply_dialog_result(app: &mut App, action: NativeAction, path: Option<PathBuf>) {
     match path {
         Some(path) => match action {
             NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
@@ -864,23 +864,6 @@ fn native_dialog(
         },
         None => app.cancel_save(),
     }
-    Ok(terminal)
-}
-
-/// Open file dialog for localization files.
-fn open_file_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(t!("dialog.open"))
-        .add_filter(t!("dialog.filter_locale"), &["yml", "yaml", "toml", "json"])
-        .add_filter(t!("dialog.filter_all"), &["*"])
-        .pick_file()
-}
-
-/// Open folder dialog for localization folder.
-fn open_folder_dialog() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_title(t!("dialog.open_folder"))
-        .pick_folder()
 }
 
 /// Handler of an application command.
@@ -1271,6 +1254,20 @@ impl App {
         *idx = (*idx as i32 + delta).clamp(0, len as i32 - 1) as usize;
     }
 
+    /// Puts the cursor back on the same key and language after the lists change.
+    ///
+    /// Indices are only valid for the list they came from, so the items are
+    /// looked up by value; missing items fall back to the first row.
+    fn restore_selection(&mut self, key_path: Option<&str>, lang: Option<&str>) {
+        self.key_row = key_path
+            .and_then(|path| self.tree.rows.iter().position(|row| row.path == path))
+            .unwrap_or(0);
+        self.lang_idx = lang
+            .and_then(|code| self.lang_rows().iter().position(|row| row.code == code))
+            .unwrap_or(0);
+        self.clamp_selections();
+    }
+
     /// Clamps selection indices to valid ranges after the tree or language list changes.
     fn clamp_selections(&mut self) {
         let langs = self.lang_rows().len();
@@ -1644,13 +1641,24 @@ impl App {
             if fixed {
                 return;
             }
+            // The visible lists change, so the indices are meaningless on their
+            // own: remember the selected key and language and find them again.
+            let key_path = self.selected_key().map(|row| row.path.clone());
+            let lang = self.selected_lang();
             // Esc removes the filter and restores collapsed groups.
             if let Some(saved) = self.search_saved_collapsed.take() {
                 self.collapsed = saved;
             }
+            // A key inside a group that was collapsed before the search stays
+            // visible: its ancestors are expanded instead of losing the row.
+            if let Some(path) = &key_path {
+                self.collapsed
+                    .retain(|group| !path.starts_with(&format!("{group}.")));
+            }
             self.search = None;
             self.mode = Mode::Normal;
             self.rebuild_tree();
+            self.restore_selection(key_path.as_deref(), lang.as_deref());
             return;
         }
 
@@ -1999,6 +2007,62 @@ mod tests {
             app.key_state_all_langs("hello"),
             TranslationState::Missing,
             "an empty translation is not a translation"
+        );
+    }
+
+    #[test]
+    fn removing_search_keeps_the_selected_key() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        for key in ["alpha", "beta", "gamma", "delta"] {
+            app.store.add_key(key);
+        }
+        app.rebuild_tree();
+        app.focus = Panel::Keys;
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(press(KeyCode::Char('f')));
+        for ch in ['g', 'a', 'm'] {
+            app.handle_key(press(KeyCode::Char(ch)));
+        }
+        // Fix the query, mark the only match, then leave the search.
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(
+            app.selected_key().map(|row| row.path.as_str()),
+            Some("gamma")
+        );
+        app.handle_key(press(KeyCode::Char('f')));
+        app.handle_key(press(KeyCode::Esc));
+
+        assert!(app.search.is_none(), "search is closed");
+        assert_eq!(
+            app.selected_key().map(|row| row.path.as_str()),
+            Some("gamma"),
+            "the selected key survives the search"
+        );
+    }
+
+    #[test]
+    fn removing_search_keeps_the_selected_language() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string(), "de".to_string()]);
+        app.focus = Panel::Languages;
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(press(KeyCode::Char('f')));
+        app.handle_key(press(KeyCode::Char('d')));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.selected_lang().as_deref(), Some("de"));
+        app.handle_key(press(KeyCode::Char('f')));
+        app.handle_key(press(KeyCode::Esc));
+
+        assert!(app.search.is_none(), "search is closed");
+        assert_eq!(
+            app.selected_lang().as_deref(),
+            Some("de"),
+            "the selected language survives the search"
         );
     }
 

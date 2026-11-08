@@ -20,7 +20,7 @@ action:
   collapse: fold group
   collapse_all: fold groups
   panel_order: panel order
-  sort_panel: sort panel
+  sort_panel: sort
   search: search
   save: save
   open: open
@@ -60,7 +60,7 @@ dialog:
   filter_locale: Localization files
   filter_all: All files
   format: Format
-  sort_panel: Sort panel
+  sort_panel: Sort
   language: Language
   open_choice: Open
   key_comment: Comment · %{key} [%{lang}]

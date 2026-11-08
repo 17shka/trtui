@@ -1,5 +1,6 @@
 mod app;
 mod bindings;
+mod dialog;
 mod i18n;
 mod store;
 mod tree;

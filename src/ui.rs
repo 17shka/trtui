@@ -330,6 +330,31 @@ fn distribute_widths(needs: &[u16], total: u16) -> Vec<u16> {
     widths.into_iter().map(|width| width as u16).collect()
 }
 
+/// Gives the first `fixed` panels exactly their minimal width and distributes
+/// the rest of the space among the remaining panels.
+///
+/// Fixed panels keep their size while the selected row changes, so scrolling a
+/// list never resizes them.
+fn fixed_widths(needs: &[u16], total: u16, fixed: usize) -> Vec<u16> {
+    if needs.is_empty() {
+        return Vec::new();
+    }
+    // Always leave at least one panel to absorb the leftover space.
+    let fixed = fixed.min(needs.len() - 1);
+    let fixed_sum: u32 = needs[..fixed].iter().map(|need| *need as u32).sum();
+    if u32::from(total) <= fixed_sum {
+        // Not enough room even for the minimal widths: shrink the fixed ones
+        // only, so the layout still does not depend on the selection.
+        let mut widths = distribute_widths(&needs[..fixed], total);
+        widths.resize(needs.len(), 0);
+        return widths;
+    }
+    let rest = (u32::from(total) - fixed_sum) as u16;
+    let mut widths = needs[..fixed].to_vec();
+    widths.extend(distribute_widths(&needs[fixed..], rest));
+    widths
+}
+
 /// Widths of the panels in screen order.
 fn panel_widths(app: &App, total: u16, panels: &[Panel]) -> Vec<u16> {
     let needs: Vec<u16> = panels
@@ -340,13 +365,24 @@ fn panel_widths(app: &App, total: u16, panels: &[Panel]) -> Vec<u16> {
             Panel::Translations => translations_width(app),
         })
         .collect();
-    distribute_widths(&needs, total)
+    match app.order {
+        // «Keys → languages»: keys and languages only take the space they need,
+        // translations fill the rest. Scrolling the key tree then never resizes
+        // the other panels, because their width does not depend on the selection.
+        PanelOrder::KeysFirst => fixed_widths(&needs, total, 2),
+        // «Languages → keys»: language codes are short, so the languages panel
+        // also takes only its minimal width; keys and translations share the rest.
+        PanelOrder::LanguagesFirst => fixed_widths(&needs, total, 1),
+    }
 }
 
 /// A panel row: comments are shown above the item text.
 struct PanelRow {
     comments: Vec<Line<'static>>,
     lines: Vec<Line<'static>>,
+    /// Line that fills the extra height when the row wraps: for the key tree it
+    /// repeats the branch, so the wrapped lines stay attached to their item.
+    continuation: Option<Line<'static>>,
 }
 
 impl PanelRow {
@@ -550,7 +586,11 @@ fn compose_side(
     if let Some(row) = row {
         lines.extend(row.lines.iter().cloned());
     }
-    lines.resize(height, Line::default());
+    // The other panel may be taller, so the wrapped row continues below its text.
+    let continuation = row
+        .and_then(|row| row.continuation.clone())
+        .unwrap_or_default();
+    lines.resize(height, continuation);
     lines
 }
 
@@ -634,6 +674,7 @@ fn language_rows(app: &App, width: usize) -> Vec<PanelRow> {
             PanelRow {
                 comments,
                 lines: language_text_lines(row, width, code_style),
+                continuation: None,
             }
         })
         .collect()
@@ -687,17 +728,30 @@ fn key_rows(app: &App, width: usize) -> Vec<PanelRow> {
             } else {
                 None
             };
+            let continuation = tree_continuation(&row.prefix);
+            let lines = key_text_lines(row, width, name_style, &continuation);
             PanelRow {
                 comments: comment
                     .map(|comment| comment_lines(comment, width, &key_comment_indent(&row.prefix)))
                     .unwrap_or_default(),
-                lines: key_text_lines(row, width, name_style),
+                lines,
+                continuation: (!continuation.is_empty()).then(|| {
+                    Line::from(Span::styled(
+                        continuation,
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                }),
             }
         })
         .collect()
 }
 
-fn key_text_lines(row: &TreeRow, width: usize, name_style: Style) -> Vec<Line<'static>> {
+fn key_text_lines(
+    row: &TreeRow,
+    width: usize,
+    name_style: Style,
+    continuation: &str,
+) -> Vec<Line<'static>> {
     let prefix_width = UnicodeWidthStr::width(row.prefix.as_str());
     let total_width = prefix_width + UnicodeWidthStr::width(row.name.as_str());
     if total_width <= width {
@@ -708,7 +762,6 @@ fn key_text_lines(row: &TreeRow, width: usize, name_style: Style) -> Vec<Line<'s
     }
 
     let available = width.saturating_sub(prefix_width).max(1);
-    let indent = prefix_width.min(width.saturating_sub(1));
     wrap_text(&row.name, available, available)
         .into_iter()
         .enumerate()
@@ -719,13 +772,31 @@ fn key_text_lines(row: &TreeRow, width: usize, name_style: Style) -> Vec<Line<'s
                     row.prefix.clone(),
                     Style::default().fg(Color::DarkGray),
                 ));
-            } else if indent > 0 {
-                spans.push(Span::raw(" ".repeat(indent)));
+            } else if !continuation.is_empty() {
+                spans.push(Span::styled(
+                    continuation.to_string(),
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
             spans.push(Span::styled(chunk, name_style));
             Line::from(spans)
         })
         .collect()
+}
+
+/// Prefix of the lines that continue a wrapped tree row.
+///
+/// The branch characters stay and the connector becomes a vertical line, so the
+/// key name keeps its column: `  ├── ` → `  │   `.
+fn tree_continuation(prefix: &str) -> String {
+    if prefix.is_empty() {
+        return String::new();
+    }
+    let base = prefix
+        .strip_suffix("├── ")
+        .or_else(|| prefix.strip_suffix("└── "))
+        .unwrap_or(prefix);
+    format!("{base}│   ")
 }
 
 /// Translation rows: comments live in the keys panel only.
@@ -735,6 +806,7 @@ fn translation_rows(app: &App, width: usize) -> Vec<PanelRow> {
         .map(|row| PanelRow {
             comments: Vec::new(),
             lines: translation_text_lines(row, width),
+            continuation: None,
         })
         .collect()
 }
@@ -1517,6 +1589,74 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_tree_row_keeps_its_branch() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        app.store.set_translation(
+            "settings.menu.title",
+            "en",
+            "A translation that is long enough to be wrapped over several lines in the panel",
+        );
+        app.rebuild_tree();
+
+        let lines = render_lines(&app);
+        let row = lines
+            .iter()
+            .position(|line| line.contains("└── title"))
+            .expect("the key row is visible");
+        let branch = lines[row]
+            .chars()
+            .position(|ch| ch == '└')
+            .expect("the row has a connector");
+        let next: Vec<char> = lines[row + 1].chars().collect();
+        assert_eq!(next[branch], '│', "the wrapped line continues the branch");
+    }
+
+    #[test]
+    fn tree_continuation_replaces_the_connector() {
+        assert_eq!(tree_continuation(""), "");
+        assert_eq!(tree_continuation("  ├── "), "  │   ");
+        assert_eq!(tree_continuation("  └── "), "  │   ");
+        assert_eq!(tree_continuation("│   ├── "), "│   │   ");
+    }
+
+    #[test]
+    fn wrapped_key_name_keeps_its_column() {
+        let row = TreeRow {
+            path: "settings.menu.appearance.theme".to_string(),
+            name: "appearance.theme.with.a.very.long.name".to_string(),
+            prefix: "│   │   ├── ".to_string(),
+            leaf: true,
+        };
+        let continuation = tree_continuation(&row.prefix);
+        let lines = key_text_lines(&row, 20, Style::default(), &continuation);
+        assert!(lines.len() > 1, "the name is wrapped");
+        let first: Vec<char> = line_text(&lines[0]).chars().collect();
+        let second: Vec<char> = line_text(&lines[1]).chars().collect();
+        let column = first
+            .iter()
+            .position(|ch| *ch == 'a')
+            .expect("the name starts somewhere");
+        let connector = first
+            .iter()
+            .position(|ch| *ch == '├')
+            .expect("the row has a connector");
+        assert_eq!(second[connector], '│', "the branch continues");
+        assert!(
+            second[column..].iter().any(|ch| !ch.is_whitespace()),
+            "the wrapped name stays in its column"
+        );
+    }
+
+    fn line_text(line: &Line<'static>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
     fn sort_panel_lists_every_field() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
@@ -1526,7 +1666,7 @@ mod tests {
             field: SortField::Name,
         };
         let text = render(&app);
-        assert!(text.contains("Sort panel"));
+        assert!(text.contains("Sort — Keys"));
         assert!(text.contains("Name"));
         assert!(text.contains("Length"));
         assert!(text.contains("Translation"));
@@ -1828,6 +1968,49 @@ mod tests {
     fn widths_fit_a_narrow_area() {
         let widths = distribute_widths(&[10, 20, 50], 40);
         assert_eq!(widths.iter().map(|width| *width as u32).sum::<u32>(), 40);
+    }
+
+    #[test]
+    fn languages_first_fixes_the_languages_width() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let app = sample("en", PanelOrder::LanguagesFirst);
+
+        let widths = panel_widths(&app, 120, app.panels());
+        assert_eq!(
+            widths[0],
+            langs_width(&app),
+            "languages take only the minimal width"
+        );
+        assert_eq!(widths.iter().map(|width| *width as u32).sum::<u32>(), 120);
+    }
+
+    #[test]
+    fn keys_first_panels_keep_their_width_on_selection() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::KeysFirst);
+        app.store.add_key("zebra");
+        app.store
+            .set_translation("zebra", "en", "a very long translation value");
+        app.store.set_translation("about", "en", "x");
+        app.rebuild_tree();
+
+        let row_of = |app: &App, path: &str| {
+            app.tree
+                .rows
+                .iter()
+                .position(|row| row.path == path)
+                .unwrap()
+        };
+
+        app.key_row = row_of(&app, "about");
+        let short = panel_widths(&app, 120, app.panels());
+        app.key_row = row_of(&app, "zebra");
+        let long = panel_widths(&app, 120, app.panels());
+
+        assert_eq!(short, long, "selection must not resize the panels");
+        assert_eq!(short.iter().map(|width| *width as u32).sum::<u32>(), 120);
     }
 
     #[test]

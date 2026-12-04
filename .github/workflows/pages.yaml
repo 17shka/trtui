@@ -18,6 +18,12 @@ jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    env:
+      # `GITHUB_TOKEN` cannot create a Pages site, so turning Pages on for a
+      # repository that never had it needs a personal access token with the
+      # `repo` scope, stored as the `PAGES_TOKEN` secret. Without it the site
+      # has to be enabled by hand in the repository settings.
+      PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -27,12 +33,29 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: trunk
+      - name: Enable Pages
+        if: env.PAGES_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ env.PAGES_TOKEN }}
+        run: |
+          gh api --method POST "repos/${{ github.repository }}/pages" \
+            -f build_type=workflow ||
+            echo "Pages is already enabled for this repository"
+      - name: Require Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build_type=$(gh api "repos/${{ github.repository }}/pages" --jq .build_type || true)
+          if [[ "$build_type" != "workflow" ]]; then
+            echo "::error::GitHub Pages does not build from GitHub Actions. Set Settings → Pages → Source: GitHub Actions, or add a personal access token with the repo scope as the PAGES_TOKEN secret."
+            exit 1
+          fi
       - id: pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       - name: Build the web app
         # Project pages live under /<repository>/, user pages at the root.
         run: trunk build --release --public-url "${{ steps.pages.outputs.base_path }}/"
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
@@ -45,4 +68,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

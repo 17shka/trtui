@@ -10,6 +10,7 @@ sort:
     length: Длина
     translation: Перевод
 action:
+  # jj
   panel: панель
   select: выбор
   page: страница
@@ -31,13 +32,14 @@ action:
   "yes": да
   "no": нет
   language: язык
+  backend: бэкенд
   new_editor: новый редактор
   priority_up: выше
   priority_down: ниже
   comment: комментарий
   comments: комментарии
 confirm:
-  unsaved: Есть несохранённые изменения.
+  unsaved: Есть несохранённые изменения
   save: Сохранить
   dont_save: Не сохранять
   cancel: Отмена
@@ -62,6 +64,7 @@ dialog:
   format: Формат
   sort_panel: Сортировка
   language: Язык
+  backend: Бэкенд отрисовки
   open_choice: Открыть
   key_comment: Комментарий · %{key} [%{lang}]
   lang_comment: Комментарий к языку · %{lang}
@@ -79,6 +82,11 @@ msg:
   lang_invalid: Некорректный код языка
   comments_unsupported: Этот формат не поддерживает комментарии
   select_item: Сначала выберите элемент
+  save_failed: Не удалось сохранить файл
+  finished: Сессия завершена — перезагрузите страницу
+  web_failed: Не удалось запустить редактор в этом браузере
+  backend_failed: Не удалось переключиться на бэкенд %{name}
 open:
   choice_file: Файл
   choice_folder: Папка
+  choice_builtin: Строки интерфейса

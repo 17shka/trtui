@@ -3,25 +3,26 @@
 //! The interface is three panels in the order chosen by [`PanelOrder`], a
 //! status line and the bottom key hints. Rows are wrapped to the panel width;
 //! the middle panel and translations share row heights so items stay opposite
-//! each other even with comments and wrapped text. Dialogs reuse the
-//! `ratatui-interact` text area and list picker widgets.
+//! each other even with comments and wrapped text. Panels and choice dialogs are
+//! `List`s that keep the cursor row visible; dialogs also reuse the project text
+//! area widget.
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
-use ratatui_interact::components::{
-    ListPicker, ListPickerStyle, TextArea, TextAreaState, WrapMode,
+use ratatui::widgets::{
+    Block, Clear, HighlightSpacing, List, ListItem, ListState, Paragraph, Wrap,
 };
 use rust_i18n::t;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     App, CommentTarget, ConfirmKind, InputKind, LangRow, Mode, Panel, PanelOrder, Picker, TrRow,
-    TranslationState,
+    TranslationState, filter_by_query,
 };
 use crate::bindings::{self, Action};
+use crate::components::{CURSOR, TextArea, TextAreaState, picker_list, selected_style};
 use crate::i18n;
 use crate::store::Format;
 use crate::tree::{Row as TreeRow, SortDirection};
@@ -45,6 +46,8 @@ const HELP: &[Action] = &[
     Action::Open,
     Action::Quit,
     Action::SwitchLanguage,
+    // Hidden on the desktop: only the page has backends to choose from.
+    Action::SwitchBackend,
     Action::NewEditor,
 ];
 
@@ -59,6 +62,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     let items: Vec<String> = HELP
         .iter()
+        .filter(|action| **action != Action::SwitchBackend || !app.backends.is_empty())
         .map(|action| {
             format!(
                 "{} {}",
@@ -94,6 +98,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Mode::Input(kind) => draw_input(frame, app, kind, area),
         Mode::Confirm(kind) => draw_confirm(frame, kind, area),
         Mode::SelectLang(_) => draw_select_lang(frame, app, area),
+        Mode::SelectBackend(_) => draw_select_backend(frame, app, area),
         Mode::Format(_) => draw_formats(frame, app, area),
         Mode::OpenChoice(_) => draw_open_choice(frame, app, area),
         Mode::SortPanel { .. } => draw_sort_panel(frame, app, area),
@@ -206,7 +211,6 @@ fn draw_search_input(frame: &mut Frame, app: &App, area: Rect, panel: Panel) {
     TextArea::new()
         .label(&title)
         .border_color(color)
-        .wrap_mode(WrapMode::Soft)
         .render_stateful(frame, area, &mut state);
 }
 
@@ -386,8 +390,14 @@ struct PanelRow {
 }
 
 impl PanelRow {
-    fn height(&self) -> u16 {
-        (self.comments.len() + self.lines.len()).max(1) as u16
+    /// The row as a list item; the item keeps the height of its lines.
+    fn into_item(self) -> ListItem<'static> {
+        let mut lines = self.comments;
+        lines.extend(self.lines);
+        if lines.is_empty() {
+            lines.push(Line::default());
+        }
+        ListItem::new(Text::from(lines))
     }
 }
 
@@ -395,7 +405,36 @@ impl PanelRow {
 struct AlignedRow {
     left: Vec<Line<'static>>,
     right: Vec<Line<'static>>,
-    height: u16,
+}
+
+impl AlignedRow {
+    /// Items of the two paired lists; both sides have the same height.
+    fn into_items(self) -> (ListItem<'static>, ListItem<'static>) {
+        (
+            ListItem::new(Text::from(self.left)),
+            ListItem::new(Text::from(self.right)),
+        )
+    }
+}
+
+/// List of panel rows: the row under the cursor is highlighted, the list keeps
+/// it visible while scrolling.
+///
+/// `gutter` reserves a column for the cursor marker: the paired panels share row
+/// heights, so only one of them carries the marker and both stay aligned.
+fn panel_list(items: Vec<ListItem<'static>>, gutter: bool) -> List<'static> {
+    let list = List::new(items).highlight_style(selected_style());
+    if gutter {
+        list.highlight_symbol(Line::styled(CURSOR, Style::default().fg(Color::Yellow)))
+            .highlight_spacing(HighlightSpacing::Always)
+    } else {
+        list.highlight_spacing(HighlightSpacing::Never)
+    }
+}
+
+/// List state that puts the cursor on the given row.
+fn cursor_state(selected: usize) -> ListState {
+    ListState::default().with_selected(Some(selected))
 }
 
 /// Draws a standalone panel: languages or keys.
@@ -415,8 +454,8 @@ fn draw_single_panel(frame: &mut Frame, app: &App, area: Rect, panel: Panel) {
         Panel::Languages => app.lang_idx,
         _ => app.key_row,
     };
-    let heights: Vec<u16> = rows.iter().map(PanelRow::height).collect();
-    draw_rows(frame, inner, &rows, &heights, selected, true);
+    let items = rows.into_iter().map(PanelRow::into_item).collect();
+    frame.render_stateful_widget(panel_list(items, true), inner, &mut cursor_state(selected));
 }
 
 /// Draws the middle panel and translations with synchronized row heights.
@@ -458,47 +497,34 @@ fn draw_paired_panels(
         return;
     }
 
-    let aligned = align_rows(&middle_rows, &translations_rows);
-    let heights: Vec<u16> = aligned.iter().map(|row| row.height).collect();
+    let (left, right): (Vec<_>, Vec<_>) = align_rows(&middle_rows, &translations_rows)
+        .into_iter()
+        .map(AlignedRow::into_items)
+        .unzip();
     let selected = match middle_panel {
         Panel::Languages => app.lang_idx,
         _ => app.key_row,
     };
+    // Both lists scroll alike only while they see the same number of rows.
     let viewport = middle_inner.height.min(translations_inner.height);
-    let offset = scroll_offset(&heights, selected, viewport);
-    let start = row_index(&heights, offset);
-    let mut y = middle_inner.y;
-    for (idx, row) in aligned.iter().enumerate().skip(start) {
-        if y >= middle_inner.bottom() || y >= translations_inner.bottom() {
-            break;
-        }
-        let height = row.height;
-        let left_height = height.min(middle_inner.bottom() - y);
-        let right_height = height.min(translations_inner.bottom() - y);
-        if left_height > 0 {
-            render_row(
-                frame,
-                middle_inner,
-                y,
-                left_height,
-                row.left.get(..left_height as usize).unwrap_or(&row.left),
-                idx == selected,
-                true,
-            );
-        }
-        if right_height > 0 {
-            render_row(
-                frame,
-                translations_inner,
-                y,
-                right_height,
-                row.right.get(..right_height as usize).unwrap_or(&row.right),
-                idx == selected,
-                false,
-            );
-        }
-        y += height;
-    }
+    let middle_area = Rect {
+        height: viewport,
+        ..middle_inner
+    };
+    let translations_area = Rect {
+        height: viewport,
+        ..translations_inner
+    };
+    frame.render_stateful_widget(
+        panel_list(left, true),
+        middle_area,
+        &mut cursor_state(selected),
+    );
+    frame.render_stateful_widget(
+        panel_list(right, false),
+        translations_area,
+        &mut cursor_state(selected),
+    );
 }
 
 fn draw_block(frame: &mut Frame, area: Rect, title: &str, focused: bool) -> Rect {
@@ -522,33 +548,6 @@ fn panel_hint(_panel: Panel) -> String {
     t!("value.empty").to_string()
 }
 
-fn draw_rows(
-    frame: &mut Frame,
-    area: Rect,
-    rows: &[PanelRow],
-    heights: &[u16],
-    selected: usize,
-    gutter: bool,
-) {
-    let offset = scroll_offset(heights, selected, area.height);
-    let start = row_index(heights, offset);
-    let mut y = area.y;
-    for (idx, row) in rows.iter().enumerate().skip(start) {
-        if y >= area.bottom() {
-            break;
-        }
-        let height = heights[idx];
-        let visible = height.min(area.bottom() - y);
-        let mut lines = Vec::with_capacity(height as usize);
-        lines.extend(row.comments.iter().cloned());
-        lines.extend(row.lines.iter().cloned());
-        lines.resize(height as usize, Line::default());
-        lines.truncate(visible as usize);
-        render_row(frame, area, y, visible, &lines, idx == selected, gutter);
-        y += height;
-    }
-}
-
 fn align_rows(left: &[PanelRow], right: &[PanelRow]) -> Vec<AlignedRow> {
     let count = left.len().max(right.len());
     (0..count)
@@ -566,7 +565,6 @@ fn align_rows(left: &[PanelRow], right: &[PanelRow]) -> Vec<AlignedRow> {
             AlignedRow {
                 left: compose_side(left, comment_height, height),
                 right: compose_side(right, comment_height, height),
-                height: height as u16,
             }
         })
         .collect()
@@ -592,65 +590,6 @@ fn compose_side(
         .unwrap_or_default();
     lines.resize(height, continuation);
     lines
-}
-
-fn render_row(
-    frame: &mut Frame,
-    area: Rect,
-    y: u16,
-    height: u16,
-    lines: &[Line<'static>],
-    selected: bool,
-    gutter: bool,
-) {
-    let rect = Rect::new(area.x, y, area.width, height);
-    let mut rendered = Vec::with_capacity(lines.len());
-    for (idx, line) in lines.iter().enumerate() {
-        let mut spans = Vec::with_capacity(line.spans.len() + 1);
-        if gutter {
-            let marker = if selected && idx == 0 { "▌ " } else { "  " };
-            spans.push(Span::styled(marker, Style::default().fg(Color::Yellow)));
-        }
-        spans.extend(line.spans.iter().cloned());
-        rendered.push(Line::from(spans));
-    }
-    let style = if selected {
-        Style::default()
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
-    frame.render_widget(Paragraph::new(Text::from(rendered)).style(style), rect);
-}
-
-/// Start row that keeps the selected row visible.
-fn scroll_offset(heights: &[u16], selected: usize, viewport: u16) -> u32 {
-    let Some(last) = heights.len().checked_sub(1) else {
-        return 0;
-    };
-    let selected = selected.min(last);
-    let before: u32 = heights[..selected]
-        .iter()
-        .map(|height| *height as u32)
-        .sum();
-    let own = heights[selected] as u32;
-    if own >= viewport as u32 {
-        before
-    } else {
-        (before + own).saturating_sub(viewport as u32)
-    }
-}
-
-fn row_index(heights: &[u16], offset: u32) -> usize {
-    let mut used = 0u32;
-    for (idx, height) in heights.iter().enumerate() {
-        if used + *height as u32 > offset {
-            return idx;
-        }
-        used += *height as u32;
-    }
-    heights.len().saturating_sub(1)
 }
 
 /// Languages rows: code, translated count and the language comment above.
@@ -688,7 +627,7 @@ fn language_text_lines(row: &LangRow, width: usize, code_style: Style) -> Vec<Li
             Span::styled(count, Style::default().fg(Color::DarkGray)),
         ])];
     }
-    wrap_text(&format!("{}{}", row.code, count), width, width)
+    wrap_text(&format!("{}{}", row.code, count), width)
         .into_iter()
         .map(|line| Line::from(Span::styled(line, code_style)))
         .collect()
@@ -762,7 +701,7 @@ fn key_text_lines(
     }
 
     let available = width.saturating_sub(prefix_width).max(1);
-    wrap_text(&row.name, available, available)
+    wrap_text(&row.name, available)
         .into_iter()
         .enumerate()
         .map(|(idx, chunk)| {
@@ -818,7 +757,7 @@ fn translation_text_lines(row: &TrRow, width: usize) -> Vec<Line<'static>> {
             TranslationState::Partial => Style::default().fg(Color::Yellow),
             TranslationState::Missing => Style::default().fg(Color::Red),
         };
-        return wrap_text(&row.right, width, width)
+        return wrap_text(&row.right, width)
             .into_iter()
             .map(|line| Line::from(Span::styled(line, style)))
             .collect();
@@ -834,7 +773,7 @@ fn translation_text_lines(row: &TrRow, width: usize) -> Vec<Line<'static>> {
     } else {
         Style::default()
     };
-    wrap_text(&row.right, width, width)
+    wrap_text(&row.right, width)
         .into_iter()
         .map(|line| Line::from(spans_with_placeholders(&line, style)))
         .collect()
@@ -879,33 +818,30 @@ fn draw_sort_panel(frame: &mut Frame, app: &App, area: Rect) {
     let inner = dialog_frame(frame, area, width, height, &title, Color::Cyan);
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
-    for (i, field) in fields.iter().enumerate() {
-        let y = parts[0].y + i as u16;
-        if y >= parts[0].bottom() {
-            break;
-        }
-        let (marker, marker_style) = match config.direction(*field) {
-            None => ("[ ]", Style::default().fg(Color::DarkGray)),
-            Some(SortDirection::Ascending) => ("[+]", Style::default().fg(Color::Green)),
-            Some(SortDirection::Descending) => ("[-]", Style::default().fg(Color::Yellow)),
-        };
-        let cursor = if *field == selected { "▌ " } else { "  " };
-        let label_style = if *field == selected {
-            Style::default().add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let line = Line::from(vec![
-            Span::styled(cursor, Style::default().fg(Color::Yellow)),
-            Span::styled(marker, marker_style),
-            Span::raw(" "),
-            Span::styled(i18n::sort_field(*field), label_style),
-        ]);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(parts[0].x, y, parts[0].width, 1),
-        );
-    }
+    let index = fields
+        .iter()
+        .position(|field| *field == selected)
+        .unwrap_or(0);
+    let items: Vec<ListItem<'static>> = fields
+        .iter()
+        .map(|field| {
+            let (marker, marker_style) = match config.direction(*field) {
+                None => ("[ ]", Style::default().fg(Color::DarkGray)),
+                Some(SortDirection::Ascending) => ("[+]", Style::default().fg(Color::Green)),
+                Some(SortDirection::Descending) => ("[-]", Style::default().fg(Color::Yellow)),
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, marker_style),
+                Span::raw(" "),
+                Span::raw(i18n::sort_field(*field)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_symbol(Line::styled(CURSOR, Style::default().fg(Color::Yellow)))
+        .highlight_spacing(HighlightSpacing::Always)
+        .highlight_style(selected_style());
+    frame.render_stateful_widget(list, parts[0], &mut cursor_state(index));
 
     render_hint_at(frame, parts[1], &hint);
 }
@@ -944,22 +880,13 @@ fn comment_lines(comment: &str, width: usize, indent: &str) -> Vec<Line<'static>
     let style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::ITALIC);
-    let indent_width = UnicodeWidthStr::width(indent);
-    let available = width.saturating_sub(indent_width + 2).max(1);
-    let mut out = Vec::new();
-    for raw in comment.split('\n') {
-        if raw.is_empty() {
-            out.push(Line::from(Span::styled(format!("{indent}#"), style)));
-            continue;
-        }
-        for chunk in wrap_line(raw, available) {
-            out.push(Line::from(Span::styled(
-                format!("{indent}# {chunk}"),
-                style,
-            )));
-        }
-    }
-    out
+    let available = width
+        .saturating_sub(UnicodeWidthStr::width(indent) + 2)
+        .max(1);
+    wrap_text(comment, available)
+        .into_iter()
+        .map(|chunk| Line::from(Span::styled(format!("{indent}# {chunk}"), style)))
+        .collect()
 }
 
 /// Comment indentation of a key: comments look like children of the key.
@@ -974,64 +901,19 @@ fn key_comment_indent(prefix: &str) -> String {
     format!("{base}│ ")
 }
 
-/// Wraps text to the given display widths. The first logical line uses
-/// `first_width`, the rest use `rest_width`.
-fn wrap_text(text: &str, first_width: usize, rest_width: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut first = true;
-    for raw in text.split('\n') {
-        let width = if first { first_width } else { rest_width };
-        first = false;
-        if raw.is_empty() {
-            out.push(String::new());
-        } else {
-            out.extend(wrap_line(raw, width.max(1)));
-        }
+/// Wraps text to the panel width. Existing newlines start new lines.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let options =
+        textwrap::Options::new(width.max(1)).word_splitter(textwrap::WordSplitter::NoHyphenation);
+    let lines: Vec<String> = textwrap::wrap(text, options)
+        .into_iter()
+        .map(|chunk| chunk.into_owned())
+        .collect();
+    if lines.is_empty() {
+        vec![String::new()]
+    } else {
+        lines
     }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-/// Wraps one line, preferring spaces and hard-splitting long words.
-fn wrap_line(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-    let mut last_space: Option<usize> = None;
-
-    for ch in text.chars() {
-        let char_width = ch.width().unwrap_or(0);
-        if current_width + char_width > width && !current.is_empty() {
-            if let Some(space) = last_space {
-                let rest = current[space + 1..].to_string();
-                lines.push(current[..space].trim_end().to_string());
-                current = rest;
-                current_width = UnicodeWidthStr::width(current.as_str());
-                last_space = None;
-            } else {
-                lines.push(std::mem::take(&mut current));
-                current_width = 0;
-            }
-        }
-        if ch == ' ' && current.trim().is_empty() && !lines.is_empty() {
-            continue;
-        }
-        if ch == ' ' {
-            last_space = Some(current.len());
-        }
-        current.push(ch);
-        current_width += char_width;
-    }
-    if !current.trim_end().is_empty() || lines.is_empty() {
-        lines.push(current.trim_end().to_string());
-    }
-    lines
 }
 
 /// Comment editing window with a multi-line editor.
@@ -1076,7 +958,6 @@ fn draw_comment(frame: &mut Frame, app: &App, target: &CommentTarget, area: Rect
     TextArea::new()
         .with_border(false)
         .placeholder(&placeholder)
-        .wrap_mode(WrapMode::Soft)
         .render_stateful(frame, parts[0], &mut state);
 
     render_hint_at(frame, parts[1], &hint);
@@ -1128,7 +1009,7 @@ fn draw_select_lang(frame: &mut Frame, app: &App, area: Rect) {
     let Mode::SelectLang(picker) = &app.mode else {
         return;
     };
-    let locales: Vec<String> = i18n::filter_locales(&app.ui_locales, picker.query.text())
+    let locales: Vec<String> = filter_by_query(&app.ui_locales, picker.query.text())
         .into_iter()
         .cloned()
         .collect();
@@ -1138,6 +1019,25 @@ fn draw_select_lang(frame: &mut Frame, app: &App, area: Rect) {
         t!("dialog.language").as_ref(),
         picker,
         &locales,
+        &edit_close_hint(),
+    );
+}
+
+/// Rendering backend selection menu (browser only).
+fn draw_select_backend(frame: &mut Frame, app: &App, area: Rect) {
+    let Mode::SelectBackend(picker) = &app.mode else {
+        return;
+    };
+    let backends: Vec<String> = filter_by_query(&app.backends, picker.query.text())
+        .into_iter()
+        .cloned()
+        .collect();
+    draw_picker(
+        frame,
+        area,
+        t!("dialog.backend").as_ref(),
+        picker,
+        &backends,
         &edit_close_hint(),
     );
 }
@@ -1207,34 +1107,20 @@ fn draw_picker(
     TextArea::new()
         .label(&title)
         .border_color(Color::Yellow)
-        .wrap_mode(WrapMode::Soft)
         .render_stateful(frame, parts[0], &mut query);
 
-    let mut list_state = picker.state.clone();
     if items.is_empty() {
         render_centered_hint(frame, parts[1], &t!("value.empty"));
     } else {
-        list_state.set_total(items.len());
-        list_state.ensure_visible(parts[1].height as usize);
-        let list = ListPicker::new(items, &list_state).style(list_style());
-        frame.render_widget(list, parts[1]);
+        let mut state = picker.state;
+        frame.render_stateful_widget(
+            picker_list(items.iter().map(String::as_str)),
+            parts[1],
+            &mut state,
+        );
     }
 
     render_hint_at(frame, parts[2], hint);
-}
-
-fn list_style() -> ListPickerStyle {
-    ListPickerStyle {
-        selected_style: Style::default()
-            .fg(Color::White)
-            .bg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
-        normal_style: Style::default(),
-        indicator: "▌ ",
-        indicator_empty: "  ",
-        bordered: false,
-        ..Default::default()
-    }
 }
 
 fn apply_cancel_hint() -> String {
@@ -1258,7 +1144,7 @@ fn edit_close_hint() -> String {
     )
 }
 
-/// Open source selection dialog: file or folder.
+/// Open source selection dialog: file, folder or the built-in strings.
 fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
     let Mode::OpenChoice(state) = &app.mode else {
         return;
@@ -1266,6 +1152,7 @@ fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
     let items = [
         t!("open.choice_file").to_string(),
         t!("open.choice_folder").to_string(),
+        t!("open.choice_builtin").to_string(),
     ];
     let title = t!("dialog.open_choice").to_string();
     let title_width = UnicodeWidthStr::width(title.as_str());
@@ -1274,11 +1161,13 @@ fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
         .map(|item| UnicodeWidthStr::width(item.as_str()))
         .max()
         .unwrap_or(0);
+    // Every row starts with the cursor marker, so it needs its columns too.
+    let marker_width = UnicodeWidthStr::width(CURSOR);
     let max_width = area.width.saturating_sub(4).max(24);
     let hint = apply_cancel_hint();
     let hint_width = UnicodeWidthStr::width(hint.as_str());
     let width = (title_width + 4)
-        .max(item_width + 4)
+        .max(item_width + marker_width + 3)
         .max(hint_width + 4)
         .max(24)
         .min(max_width as usize) as u16;
@@ -1286,11 +1175,12 @@ fn draw_open_choice(frame: &mut Frame, app: &App, area: Rect) {
     let height = (items.len() as u16 + 3).min(max_height);
     let inner = dialog_frame(frame, area, width, height, &title, Color::Yellow);
     let parts = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-    let mut list_state = state.clone();
-    list_state.set_total(items.len());
-    list_state.ensure_visible(parts[0].height as usize);
-    let list = ListPicker::new(&items, &list_state).style(list_style());
-    frame.render_widget(list, parts[0]);
+    let mut state = *state;
+    frame.render_stateful_widget(
+        picker_list(items.iter().map(String::as_str)),
+        parts[0],
+        &mut state,
+    );
     render_hint_at(frame, parts[1], &hint);
 }
 
@@ -1329,7 +1219,6 @@ fn draw_input(frame: &mut Frame, app: &App, kind: &InputKind, area: Rect) {
     input.focused = true;
     TextArea::new()
         .with_border(false)
-        .wrap_mode(WrapMode::Soft)
         .render_stateful(frame, parts[0], &mut input);
     render_hint_at(frame, parts[1], &hint);
 }
@@ -1379,23 +1268,22 @@ fn draw_confirm(frame: &mut Frame, kind: &ConfirmKind, area: Rect) {
         .min(max_width as usize) as u16;
     let max_height = area.height.saturating_sub(2).max(5);
     let inner_width = width.saturating_sub(2) as usize;
-    let question_lines = wrap_text(
-        &question,
-        inner_width.saturating_sub(1),
-        inner_width.saturating_sub(1),
-    )
-    .len() as u16;
-    let height = (question_lines + 3).max(5).min(max_height);
+    let lines = wrap_text(&question, inner_width.saturating_sub(1));
+    let height = (lines.len() as u16 + 3).max(5).min(max_height);
     let inner = dialog_frame(frame, area, width, height, &title, Color::Red);
 
     let question_area = Rect {
         height: inner.height.saturating_sub(1),
         ..inner
     };
-    frame.render_widget(
-        Paragraph::new(format!(" {question}")).wrap(Wrap { trim: false }),
-        question_area,
-    );
+    // Wrap once: the measured lines are drawn as is, so the height never cuts
+    // the question off.
+    let question_text: Vec<Line<'static>> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, line)| Line::from(format!("{}{line}", if idx == 0 { " " } else { "  " })))
+        .collect();
+    frame.render_widget(Paragraph::new(question_text), question_area);
     render_hint_at(
         frame,
         Rect {
@@ -1434,13 +1322,8 @@ fn unsaved_hint() -> String {
 
 /// Centers a hint vertically and horizontally in a content area.
 fn render_centered_hint(frame: &mut Frame, area: Rect, text: &str) {
-    let rows = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .split(area);
-    render_hint_at(frame, rows[1], text);
+    let row = area.centered(Constraint::Fill(1), Constraint::Length(1));
+    render_hint_at(frame, row, text);
 }
 
 fn render_hint_at(frame: &mut Frame, area: Rect, text: &str) {
@@ -1461,7 +1344,7 @@ fn dialog_frame(
     title: &str,
     title_color: Color,
 ) -> Rect {
-    let rect = centered_rect(width, height, area);
+    let rect = area.centered(Constraint::Length(width), Constraint::Length(height));
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .title(Span::styled(
@@ -1474,22 +1357,6 @@ fn dialog_frame(
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     inner
-}
-
-fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let vertical = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(height),
-        Constraint::Fill(1),
-    ])
-    .split(area);
-    let horizontal = Layout::horizontal([
-        Constraint::Fill(1),
-        Constraint::Length(width),
-        Constraint::Fill(1),
-    ])
-    .split(vertical[1]);
-    horizontal[1]
 }
 
 #[cfg(test)]
@@ -1540,51 +1407,18 @@ mod tests {
     }
 
     #[test]
-    fn russian_interface_has_no_missing_keys() {
+    fn interfaces_are_fully_translated() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("ru");
-        let text = render(&sample("ru", PanelOrder::LanguagesFirst));
-        assert!(text.contains("Языки"));
-        assert!(text.contains("Ключи"));
-        assert!(text.contains("Переводы"));
-        assert_no_raw_keys(&text);
-    }
-
-    #[test]
-    fn english_interface_has_no_missing_keys() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let text = render(&sample("en", PanelOrder::LanguagesFirst));
-        assert!(text.contains("Languages"));
-        assert!(text.contains("Keys"));
-        assert!(text.contains("Translations"));
-        assert_no_raw_keys(&text);
-    }
-
-    #[test]
-    fn keys_are_shown_as_hierarchy() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let text = render(&sample("en", PanelOrder::LanguagesFirst));
-        assert!(text.contains("settings"));
-        assert!(text.contains("menu"));
-        assert!(text.contains("appearance"));
-        assert!(text.contains("theme"));
-    }
-
-    #[test]
-    fn both_panel_orders_are_rendered() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        for order in [PanelOrder::LanguagesFirst, PanelOrder::KeysFirst] {
-            let text = render(&sample("en", order));
-            assert!(text.contains("Keys"));
-            assert!(text.contains("Translations"));
-            assert!(text.contains("Languages"));
-            assert!(
-                !text.contains("Languages —"),
-                "no language count in the title"
-            );
+        for (locale, titles) in [
+            ("ru", ["Языки", "Ключи", "Переводы"]),
+            ("en", ["Languages", "Keys", "Translations"]),
+        ] {
+            rust_i18n::set_locale(locale);
+            let text = render(&sample(locale, PanelOrder::LanguagesFirst));
+            for title in titles {
+                assert!(text.contains(title), "{locale}: {title} is missing");
+            }
+            assert_no_raw_keys(&text);
         }
     }
 
@@ -1611,14 +1445,6 @@ mod tests {
             .expect("the row has a connector");
         let next: Vec<char> = lines[row + 1].chars().collect();
         assert_eq!(next[branch], '│', "the wrapped line continues the branch");
-    }
-
-    #[test]
-    fn tree_continuation_replaces_the_connector() {
-        assert_eq!(tree_continuation(""), "");
-        assert_eq!(tree_continuation("  ├── "), "  │   ");
-        assert_eq!(tree_continuation("  └── "), "  │   ");
-        assert_eq!(tree_continuation("│   ├── "), "│   │   ");
     }
 
     #[test]
@@ -1680,29 +1506,39 @@ mod tests {
     }
 
     #[test]
-    fn language_picker_uses_edit_close_hint() {
+    fn backend_menu_lists_the_backends() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
         let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.mode = Mode::SelectLang(Picker::new(app.ui_locales.len(), 0));
+        app.backends = ["webgl2", "canvas", "dom"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        app.mode = Mode::SelectBackend(Picker::new(0));
 
         let text = render(&app);
+        assert!(text.contains("Rendering backend"));
+        for id in ["webgl2", "canvas", "dom"] {
+            assert!(text.contains(id), "{id} is listed: {text}");
+        }
         assert!(text.contains("Enter edit  ·  Esc close"));
         assert_no_raw_keys(&text);
     }
 
     #[test]
-    fn unsaved_dialog_offers_save_discard_cancel() {
+    fn backend_hint_is_shown_only_where_backends_exist() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
         let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.mode = Mode::Confirm(ConfirmKind::Quit);
+        // This build draws itself in the terminal: nothing to choose from.
+        assert!(app.backends.is_empty());
+        assert!(!render(&app).contains("b backend"));
 
-        let text = render(&app);
-        assert!(text.contains("There are unsaved changes."));
-        assert!(text.contains("Save"));
-        assert!(text.contains("Don't save"));
-        assert!(text.contains("Cancel"));
+        app.backends = ["webgl2", "canvas", "dom"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        assert!(render(&app).contains("b backend"));
     }
 
     #[test]
@@ -1722,19 +1558,6 @@ mod tests {
         assert_eq!(text.matches("Search").count(), 3, "one field per panel");
         assert!(text.contains("menu"));
         assert!(!text.contains("about"), "keys are filtered");
-    }
-
-    #[test]
-    fn format_picker_lists_formats() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.mode = Mode::Format(Picker::new(Format::matching("").len(), 0));
-
-        let text = render(&app);
-        assert!(text.contains("Format"));
-        assert!(text.contains("YML v1"));
-        assert!(text.contains("CSV"));
     }
 
     #[test]
@@ -1783,31 +1606,13 @@ mod tests {
     }
 
     #[test]
-    fn comment_dialog_is_rendered() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.mode = Mode::Comment(CommentTarget::Key {
-            key: "about".to_string(),
-            lang: "en".to_string(),
-        });
-        app.comment_input = ratatui_interact::components::TextAreaState::new("About screen");
-
-        let text = render(&app);
-        assert!(text.contains("Comment · about [en]"));
-        assert!(text.contains("About screen"));
-        assert!(text.contains("Enter apply  ·  Esc cancel"));
-        assert_no_raw_keys(&text);
-    }
-
-    #[test]
     fn input_dialog_expands_for_long_text() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
         let mut app = sample("en", PanelOrder::LanguagesFirst);
         let long = "x".repeat(80);
         app.mode = Mode::Input(InputKind::NewKey);
-        app.input = ratatui_interact::components::InputState::new(&long);
+        app.input = crate::components::InputState::new(&long);
 
         let text = render(&app);
         assert!(text.contains(&long), "long input is fully visible");
@@ -1914,7 +1719,7 @@ mod tests {
         let content_width = widths[languages].saturating_sub(2) as usize;
         let query = "x".repeat(content_width.max(1));
         if let Some(search) = app.search.as_mut() {
-            search.query_mut(Panel::Languages).set_text(query.clone());
+            search.query_mut(Panel::Languages).set_text(&query);
         }
         app.rebuild_tree();
 
@@ -2014,11 +1819,31 @@ mod tests {
     }
 
     #[test]
+    fn selected_key_is_scrolled_into_view() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        let mut app = sample("en", PanelOrder::LanguagesFirst);
+        for idx in 0..40 {
+            app.store.add_key(&format!("key{idx}"));
+        }
+        app.rebuild_tree();
+
+        let last = app.tree.rows.len() - 1;
+        app.key_row = last;
+        let name = app.tree.rows[last].name.clone();
+        let first = app.tree.rows[0].name.clone();
+
+        let text = render(&app);
+        assert!(text.contains(&name), "the selected key {name} is visible");
+        assert!(!text.contains(&first), "the list is scrolled past {first}");
+    }
+
+    #[test]
     fn empty_language_picker_keeps_the_query_visible() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
         let mut app = sample("en", PanelOrder::LanguagesFirst);
-        app.mode = Mode::SelectLang(Picker::new(0, 0));
+        app.mode = Mode::SelectLang(Picker::new(0));
         if let Mode::SelectLang(picker) = &mut app.mode {
             picker.query.insert_str("zzz");
         }

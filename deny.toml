@@ -1,0 +1,28 @@
+# Dependency policy: `cargo deny check` in CI.
+
+[graph]
+# The desktop and web builds pull different crates, so every target is checked.
+targets = []
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "Zlib",
+  "Unicode-3.0",
+  "Unlicense",
+  "GPL-3.0-or-later", # the editor itself
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/ratatui/ratzilla"]

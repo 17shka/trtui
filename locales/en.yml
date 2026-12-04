@@ -31,13 +31,14 @@ action:
   "yes": "yes"
   "no": "no"
   language: language
+  backend: backend
   new_editor: new editor
   priority_up: higher
   priority_down: lower
   comment: comment
   comments: comments
 confirm:
-  unsaved: There are unsaved changes.
+  unsaved: There are unsaved changes
   save: Save
   dont_save: Don't save
   cancel: Cancel
@@ -62,6 +63,7 @@ dialog:
   format: Format
   sort_panel: Sort
   language: Language
+  backend: Rendering backend
   open_choice: Open
   key_comment: Comment · %{key} [%{lang}]
   lang_comment: Language comment · %{lang}
@@ -79,6 +81,11 @@ msg:
   lang_invalid: Invalid language code
   comments_unsupported: This format does not support comments
   select_item: Select an item first
+  save_failed: Could not save the file
+  finished: Session finished — reload the page to start again
+  web_failed: Could not start the editor in this browser
+  backend_failed: Cannot switch to the %{name} backend
 open:
   choice_file: File
   choice_folder: Folder
+  choice_builtin: Interface strings

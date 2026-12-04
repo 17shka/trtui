@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use hashlink::linked_hash_map::LinkedHashMap;
 use strum::VariantArray;
 use yaml_rust2::Yaml;
 
-use crate::yaml;
+use crate::{fs, yaml};
 
 /// A YAML mapping is a vector of key-value pairs.
 type YamlMap = LinkedHashMap<Yaml, Yaml>;
@@ -235,9 +234,9 @@ pub struct Store {
 impl Store {
     /// Path — directory with `en.yml`, `ru.yml`, … files or a single file.
     pub fn load(path: PathBuf, default_langs: &[String]) -> Result<Store, StoreError> {
-        if path.is_dir() {
+        if fs::is_dir(&path) {
             Self::load_dir(path, default_langs)
-        } else if path.is_file() {
+        } else if fs::is_file(&path) {
             Self::load_file(path, default_langs)
         } else {
             Ok(Self::fresh(path, default_langs))
@@ -299,8 +298,8 @@ impl Store {
                 path: dir.clone(),
                 source,
             })?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && Format::from_path(p).is_some())
+            .into_iter()
+            .filter(|p| fs::is_file(p) && Format::from_path(p).is_some())
             .collect();
         files.sort();
 
@@ -1168,7 +1167,7 @@ fn write_value(
             None => yaml_combined(value, comments, path)?,
         },
     };
-    fs::write(path, text).map_err(|source| StoreError::Write {
+    fs::write(path, &text).map_err(|source| StoreError::Write {
         path: path.to_path_buf(),
         source,
     })
@@ -1671,6 +1670,8 @@ fn sort_keys(a: &str, b: &str) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {

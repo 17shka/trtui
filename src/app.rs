@@ -1,20 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::DefaultTerminal;
-use ratatui_interact::components::{InputState, ListPickerState, TextAreaState};
+use ratatui::widgets::ListState;
 use rust_i18n::{set_locale, t};
 use strum::IntoEnumIterator;
 
 use crate::bindings::{self, Action};
-use crate::dialog;
+use crate::components::{InputState, TextAreaState};
 use crate::i18n;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::store::{Format, Store, StoreError};
 use crate::tree::{KeyTree, SortConfig, SortField};
-use crate::ui;
 
 /// Editor panels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, strum::EnumIter)]
@@ -131,6 +127,23 @@ pub enum AfterSave {
     Open,
 }
 
+/// The desktop owns its files; the browser only downloads on an explicit save.
+const HAS_FILE_SYSTEM: bool = !cfg!(target_arch = "wasm32");
+
+/// Rendering backends of the page, the preferred one first.
+///
+/// The desktop is drawn by the terminal itself: there is nothing to choose there.
+const WEB_BACKENDS: &[&str] = &["webgl2", "canvas", "dom"];
+
+/// Backends the user can switch between; empty outside the browser.
+fn available_backends() -> Vec<String> {
+    if cfg!(target_arch = "wasm32") {
+        WEB_BACKENDS.iter().map(|id| (*id).to_string()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[derive(Clone)]
 pub enum ConfirmKind {
     DeleteKey(String),
@@ -154,8 +167,10 @@ pub enum Mode {
     Format(Picker),
     /// Choosing interface language from a list.
     SelectLang(Picker),
-    /// Choosing open source: file or folder.
-    OpenChoice(ListPickerState),
+    /// Choosing the rendering backend that draws the page.
+    SelectBackend(Picker),
+    /// Choosing open source: file, folder or the built-in interface strings.
+    OpenChoice(ListState),
     /// Sort settings panel; `field` is the row under the cursor.
     SortPanel {
         field: SortField,
@@ -163,6 +178,9 @@ pub enum Mode {
     /// Comment editing window.
     Comment(CommentTarget),
 }
+
+/// Open source choices: a file, a folder or the built-in interface strings.
+const OPEN_CHOICES: usize = 3;
 
 /// What a picker should do after a key press.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -176,21 +194,28 @@ pub enum PickerOutcome {
 /// Search field plus a scrollable list of choices.
 ///
 /// The list itself is derived from the query, so the dialog only keeps
-/// the query text and the highlighted index.
+/// the query text and the highlighted index. The list is clamped when it is
+/// rendered, so the index may point past the last item while the query changes.
 pub struct Picker {
     pub query: InputState,
-    pub state: ListPickerState,
+    pub state: ListState,
 }
 
 impl Picker {
-    /// Picker with the given number of rows and the initially highlighted one.
-    pub fn new(total: usize, selected: usize) -> Self {
-        let mut state = ListPickerState::new(total);
-        state.select(selected.min(total.saturating_sub(1)));
+    /// Picker with the initially highlighted item.
+    pub fn new(selected: usize) -> Self {
         Self {
             query: InputState::empty(),
-            state,
+            state: ListState::default().with_selected(Some(selected)),
         }
+    }
+
+    /// Highlighted item among `len` items.
+    pub fn selected(&self, len: usize) -> usize {
+        self.state
+            .selected()
+            .unwrap_or(0)
+            .min(len.saturating_sub(1))
     }
 
     /// Handles a key press. `None` means the key was consumed without closing.
@@ -202,7 +227,7 @@ impl Picker {
             return Some(PickerOutcome::Apply);
         }
         match bindings::nav_delta(key) {
-            Some(delta) if delta < 0 => self.state.select_prev(),
+            Some(delta) if delta < 0 => self.state.select_previous(),
             Some(_) => self.state.select_next(),
             None => handle_query_input(&mut self.query, key),
         }
@@ -256,6 +281,12 @@ pub struct App {
     /// Current interface language and list of available interface languages.
     pub ui_lang: String,
     pub ui_locales: Vec<String>,
+    /// Rendering backends the user can switch between; empty outside the browser.
+    pub backends: Vec<String>,
+    /// The backend that draws the page right now.
+    pub backend: String,
+    /// Backend chosen in the menu; the page switches to it on its next frame.
+    pub backend_request: Option<String>,
     /// Collapsed key groups.
     pub collapsed: HashSet<String>,
     /// State of collapsed groups before search started (restored on search exit).
@@ -416,6 +447,9 @@ impl App {
             quit: false,
             ui_lang,
             ui_locales,
+            backends: available_backends(),
+            backend: String::new(),
+            backend_request: None,
             collapsed: HashSet::new(),
             search_saved_collapsed: None,
             key_sort: SortConfig::by_name(),
@@ -713,7 +747,7 @@ impl App {
 
     /// Saves changes: immediately if a file is chosen, otherwise waits for the save dialog.
     fn autosave(&mut self) {
-        if self.store.path().is_none() {
+        if !HAS_FILE_SYSTEM || self.store.path().is_none() {
             self.dirty = true;
             return;
         }
@@ -791,6 +825,15 @@ fn placeholders(text: &str) -> Vec<String> {
     out
 }
 
+/// Values matching the query (case-insensitive), the way the pickers filter.
+pub(crate) fn filter_by_query<'a>(values: &'a [String], query: &str) -> Vec<&'a String> {
+    let query = query.to_lowercase();
+    values
+        .iter()
+        .filter(|value| value.to_lowercase().contains(&query))
+        .collect()
+}
+
 /// Editing keys shared by the dialog search fields.
 fn handle_query_input(query: &mut InputState, key: &KeyEvent) {
     match key.code {
@@ -812,51 +855,8 @@ fn handle_query_input(query: &mut InputState, key: &KeyEvent) {
     query.focused = true;
 }
 
-/// Starts the editor loop.
-pub fn run(
-    mut terminal: DefaultTerminal,
-    path: Option<PathBuf>,
-    default_langs: Vec<String>,
-    ui_locales: Vec<String>,
-    ui_lang: String,
-) -> io::Result<()> {
-    let mut app = App::new(path, &default_langs, ui_locales, ui_lang);
-    while !app.quit {
-        terminal.draw(|frame| ui::draw(frame, &app))?;
-
-        // The system dialog is modal and blocking: the terminal is released for
-        // its lifetime and re-initialized afterwards.
-        if let Some(action) = app.native.take() {
-            terminal = native_dialog(terminal, action, &mut app)?;
-            continue;
-        }
-
-        if event::poll(Duration::from_millis(250))?
-            && let event = event::read()?
-            && let Event::Key(key) = event
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key);
-        }
-    }
-    Ok(())
-}
-
-/// System file dialog: the terminal is temporarily released while it is open.
-fn native_dialog(
-    _terminal: DefaultTerminal,
-    action: NativeAction,
-    app: &mut App,
-) -> io::Result<DefaultTerminal> {
-    ratatui::restore();
-    let path = dialog::pick(action);
-    let terminal = ratatui::init();
-    apply_dialog_result(app, action, path);
-    Ok(terminal)
-}
-
 /// Applies the path chosen in a system dialog.
-fn apply_dialog_result(app: &mut App, action: NativeAction, path: Option<PathBuf>) {
+pub(crate) fn apply_dialog_result(app: &mut App, action: NativeAction, path: Option<PathBuf>) {
     match path {
         Some(path) => match action {
             NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
@@ -870,7 +870,11 @@ fn apply_dialog_result(app: &mut App, action: NativeAction, path: Option<PathBuf
 type ActionHandler = fn(&mut App);
 
 impl App {
-    fn handle_key(&mut self, key: KeyEvent) {
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) {
+        // After quitting nothing changes: the desktop loop is gone, the web page stays.
+        if self.quit {
+            return;
+        }
         // Messages are a status flash: they live until the next key press.
         self.message = None;
         match self.mode {
@@ -880,6 +884,7 @@ impl App {
             Mode::Search => self.handle_search(key),
             Mode::Format(_) => self.handle_format(key),
             Mode::SelectLang(_) => self.handle_select_lang(key),
+            Mode::SelectBackend(_) => self.handle_select_backend(key),
             Mode::OpenChoice(_) => self.handle_open_choice(key),
             Mode::SortPanel { .. } => self.handle_sort_panel(key),
             Mode::Comment(_) => self.handle_comment(key),
@@ -913,6 +918,7 @@ impl App {
             (Action::Save, App::start_format_picker),
             (Action::Search, App::start_search),
             (Action::SwitchLanguage, App::start_select_lang),
+            (Action::SwitchBackend, App::start_select_backend),
             (Action::NewEditor, App::start_new_editor),
             (Action::ToggleAllGroups, App::toggle_all_groups),
             (Action::ToggleOrder, App::toggle_order),
@@ -1000,54 +1006,101 @@ impl App {
     }
 
     /// Opens the interface language selection menu.
+    /// Opens the interface language selection menu.
     fn start_select_lang(&mut self) {
         if self.ui_locales.is_empty() {
             return;
         }
-        let locales = i18n::filter_locales(&self.ui_locales, "");
+        let locales = filter_by_query(&self.ui_locales, "");
         let selected = locales
             .iter()
             .position(|lang| lang.as_str() == self.ui_lang)
             .unwrap_or(0);
-        self.mode = Mode::SelectLang(Picker::new(locales.len(), selected));
+        self.mode = Mode::SelectLang(Picker::new(selected));
+    }
+
+    /// Text typed into the search field of the open menu.
+    fn picker_query(&self) -> Option<String> {
+        match &self.mode {
+            Mode::SelectLang(picker) | Mode::SelectBackend(picker) => {
+                Some(picker.query.text().to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// Feeds the key to the picker of the open menu: the outcome and the value
+    /// under the cursor, if any.
+    fn pick_value<'a>(
+        &mut self,
+        key: &KeyEvent,
+        values: &'a [String],
+    ) -> (Option<PickerOutcome>, Option<&'a String>) {
+        let picker = match &mut self.mode {
+            Mode::SelectLang(picker) | Mode::SelectBackend(picker) => picker,
+            _ => return (None, None),
+        };
+        let outcome = picker.handle_key(key);
+        (outcome, values.get(picker.selected(values.len())))
     }
 
     /// Handles key presses in the language selection menu.
     fn handle_select_lang(&mut self, key: KeyEvent) {
-        let query = match &self.mode {
-            Mode::SelectLang(picker) => picker.query.text().to_string(),
-            _ => return,
+        let Some(query) = self.picker_query() else {
+            return;
         };
-        let locales: Vec<String> = i18n::filter_locales(&self.ui_locales, &query)
-            .into_iter()
-            .cloned()
-            .collect();
-        let (outcome, chosen) = {
-            let Mode::SelectLang(picker) = &mut self.mode else {
-                return;
-            };
-            let outcome = picker.handle_key(&key);
-            picker.state.set_total(locales.len());
-            (outcome, locales.get(picker.state.selected_index).cloned())
+        let locales = filter_by_query(&self.ui_locales, &query);
+        let locales: Vec<String> = locales.into_iter().cloned().collect();
+        match self.pick_value(&key, &locales) {
+            (Some(PickerOutcome::Apply), Some(lang)) => {
+                let lang = lang.clone();
+                self.switch_ui_lang(&lang);
+                // The picker stays open: Esc closes it.
+            }
+            (Some(PickerOutcome::Cancel), _) => self.mode = self.base_mode(),
+            _ => {}
+        }
+    }
+
+    /// Opens the rendering backend selection menu.
+    fn start_select_backend(&mut self) {
+        if self.backends.is_empty() {
+            return;
+        }
+        let selected = self
+            .backends
+            .iter()
+            .position(|id| *id == self.backend)
+            .unwrap_or(0);
+        self.mode = Mode::SelectBackend(Picker::new(selected));
+    }
+
+    /// Handles key presses in the rendering backend menu.
+    fn handle_select_backend(&mut self, key: KeyEvent) {
+        let Some(query) = self.picker_query() else {
+            return;
         };
-        match outcome {
-            Some(PickerOutcome::Apply) => {
-                if let Some(lang) = chosen {
-                    self.switch_ui_lang(&lang);
+        let backends = filter_by_query(&self.backends, &query);
+        let backends: Vec<String> = backends.into_iter().cloned().collect();
+        match self.pick_value(&key, &backends) {
+            (Some(PickerOutcome::Apply), Some(id)) => {
+                // The page switches on its next frame; the running backend needs no request.
+                if *id != self.backend {
+                    self.backend_request = Some(id.clone());
                 }
                 // The picker stays open: Esc closes it.
             }
-            Some(PickerOutcome::Cancel) => self.mode = self.base_mode(),
-            None => {}
+            (Some(PickerOutcome::Cancel), _) => self.mode = self.base_mode(),
+            _ => {}
         }
     }
 
     /// Opens the file/folder choice dialog.
     fn start_open_choice(&mut self) {
-        self.mode = Mode::OpenChoice(ListPickerState::new(2));
+        self.mode = Mode::OpenChoice(ListState::default().with_selected(Some(0)));
     }
 
-    /// Handle open source choice: file or folder.
+    /// Handle open source choice: file, folder or the built-in interface strings.
     fn handle_open_choice(&mut self, key: KeyEvent) {
         let (outcome, index) = {
             let Mode::OpenChoice(state) = &mut self.mode else {
@@ -1059,27 +1112,40 @@ impl App {
                 Some(PickerOutcome::Apply)
             } else {
                 match bindings::nav_delta(&key) {
-                    Some(delta) if delta < 0 => state.select_prev(),
+                    Some(delta) if delta < 0 => state.select_previous(),
                     Some(_) => state.select_next(),
                     None => {}
                 }
                 None
             };
-            (outcome, state.selected_index)
+            (outcome, state.selected().unwrap_or(0).min(OPEN_CHOICES - 1))
         };
         match outcome {
             Some(PickerOutcome::Apply) => {
-                let action = if index == 0 {
-                    NativeAction::OpenFile
-                } else {
-                    NativeAction::OpenFolder
-                };
                 self.mode = self.base_mode();
-                self.native = Some(action);
+                match index {
+                    0 => self.native = Some(NativeAction::OpenFile),
+                    1 => self.native = Some(NativeAction::OpenFolder),
+                    _ => self.open_builtin(),
+                }
             }
             Some(PickerOutcome::Cancel) => self.mode = self.base_mode(),
             None => {}
         }
+    }
+
+    /// Opens the interface strings compiled into the binary.
+    ///
+    /// The catalog has no path, so saving it asks for a new file instead of
+    /// overwriting the strings the editor was built from.
+    fn open_builtin(&mut self) {
+        let mut store = Store::untitled(&i18n::available());
+        for (key, values) in i18n::catalog() {
+            for (lang, value) in values {
+                store.set_translation(&key, &lang, &value);
+            }
+        }
+        self.adopt_store(store);
     }
 
     /// `n` — new empty editor.
@@ -1355,7 +1421,7 @@ impl App {
             .iter()
             .position(|format| *format == self.store.format)
             .unwrap_or(0);
-        self.mode = Mode::Format(Picker::new(formats.len(), selected));
+        self.mode = Mode::Format(Picker::new(selected));
     }
 
     /// Handles the format selection dialog.
@@ -1370,8 +1436,8 @@ impl App {
                 return;
             };
             let outcome = picker.handle_key(&key);
-            picker.state.set_total(formats.len());
-            (outcome, formats.get(picker.state.selected_index).copied())
+            let chosen = formats.get(picker.selected(formats.len())).copied();
+            (outcome, chosen)
         };
         match outcome {
             Some(PickerOutcome::Apply) => match chosen {
@@ -1393,19 +1459,22 @@ impl App {
     /// Opens the localization catalog or file.
     fn open_path(&mut self, path: PathBuf) {
         match Store::load(path, &[]) {
-            Ok(store) => {
-                self.store = store;
-                self.dirty = false;
-                self.collapsed.clear();
-                self.search = None;
-                self.search_saved_collapsed = None;
-                self.lang_idx = 0;
-                self.key_row = 0;
-                self.mode = Mode::Normal;
-                self.rebuild_tree();
-            }
+            Ok(store) => self.adopt_store(store),
             Err(e) => self.message = Some(error_message(&e)),
         }
+    }
+
+    /// Replaces the current catalog and shows its first row.
+    fn adopt_store(&mut self, store: Store) {
+        self.store = store;
+        self.dirty = false;
+        self.collapsed.clear();
+        self.search = None;
+        self.search_saved_collapsed = None;
+        self.lang_idx = 0;
+        self.key_row = 0;
+        self.mode = Mode::Normal;
+        self.rebuild_tree();
     }
 
     /// Saves translations to the selected path and format.
@@ -1415,9 +1484,7 @@ impl App {
                 self.dirty = false;
                 self.store.is_new = false;
                 match self.pending_after_save.take() {
-                    Some(AfterSave::Quit) => self.quit = true,
-                    Some(AfterSave::Reset) => self.reset_to_empty(),
-                    Some(AfterSave::Open) => self.start_open_choice(),
+                    Some(after) => self.finish(after),
                     None => self.mode = self.base_mode(),
                 }
             }
@@ -1500,7 +1567,7 @@ impl App {
                 .unwrap_or_default()
                 .to_string(),
         };
-        self.comment_input = TextAreaState::new(initial);
+        self.comment_input = TextAreaState::new(&initial);
         self.comment_input.move_to_end();
         self.comment_input.focused = true;
         self.mode = Mode::Comment(target);
@@ -1549,9 +1616,11 @@ impl App {
             return;
         }
         let enter = key.code == KeyCode::Enter;
-        let modified = key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let modified = key.modifiers.intersects(
+            KeyModifiers::SHIFT
+                .union(KeyModifiers::CONTROL)
+                .union(KeyModifiers::ALT),
+        );
         if enter && modified {
             self.comment_input.insert_newline();
             return;
@@ -1966,12 +2035,18 @@ impl App {
             if self.store.has_content() {
                 self.pending_after_save = Some(after);
                 self.start_format_picker();
-            } else if after == AfterSave::Quit {
-                self.quit = true;
-            } else if after == AfterSave::Open {
-                self.start_open_choice();
             } else {
-                self.reset_to_empty();
+                self.finish(after);
+            }
+            return;
+        }
+        // The browser writes nothing behind the user's back: a save is a download.
+        if !HAS_FILE_SYSTEM {
+            if self.dirty {
+                self.pending_after_save = Some(after);
+                self.start_format_picker();
+            } else {
+                self.finish(after);
             }
             return;
         }
@@ -1979,6 +2054,11 @@ impl App {
         if self.dirty {
             return;
         }
+        self.finish(after);
+    }
+
+    /// Performs the action deferred until the catalog is saved.
+    fn finish(&mut self, after: AfterSave) {
         match after {
             AfterSave::Quit => self.quit = true,
             AfterSave::Reset => self.reset_to_empty(),
@@ -2152,6 +2232,53 @@ mod tests {
     }
 
     #[test]
+    fn backend_menu_requests_the_chosen_backend() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&[]);
+        app.backends = ["webgl2", "canvas", "dom"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        app.backend = "webgl2".to_string();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::SelectBackend(_)));
+
+        // The list opens on the running backend; Enter picks the next one only.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            app.backend_request, None,
+            "the running backend needs no switch"
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.backend_request.as_deref(), Some("canvas"));
+        assert!(
+            matches!(app.mode, Mode::SelectBackend(_)),
+            "Enter does not close the picker"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn picker_filter_ignores_the_case() {
+        let values: Vec<String> = ["en", "ru", "zh-Hant"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        let filtered: Vec<&str> = filter_by_query(&values, "HA")
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(filtered, vec!["zh-Hant"]);
+        assert_eq!(filter_by_query(&values, "").len(), values.len());
+    }
+
+    #[test]
     fn enter_closes_the_format_picker() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         set_locale("en");
@@ -2167,29 +2294,37 @@ mod tests {
     }
 
     #[test]
-    fn empty_editor_does_not_start_saving() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        set_locale("en");
-
+    fn saving_starts_only_with_content() {
         let mut app = app(&["en".to_string()]);
         app.start_format_picker();
-
         assert!(
             matches!(app.mode, Mode::Normal),
-            "no format dialog expected"
+            "an empty catalog is not saved"
         );
-        assert!(app.native.is_none(), "no system dialog expected");
-        assert!(app.message.is_none(), "no message expected");
+        assert!(app.native.is_none());
+
+        app.store.add_key("hello");
+        app.start_format_picker();
+        assert!(matches!(app.mode, Mode::Format(_)));
     }
 
     #[test]
-    fn catalog_with_keys_starts_saving() {
+    fn builtin_catalog_opens_without_a_path() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
         let mut app = app(&["en".to_string()]);
-        app.store.add_key("hello");
+        app.mode = Mode::OpenChoice(ListState::default().with_selected(Some(2)));
 
-        app.start_format_picker();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert!(matches!(app.mode, Mode::Format(_)));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(
+            app.store.path().is_none(),
+            "the built-in strings have no file"
+        );
+        assert!(app.store.keys.iter().any(|key| key == "action.save"));
+        assert!(app.store.langs.len() > 1, "every interface locale opens");
+        assert!(!app.dirty);
     }
 
     #[test]
@@ -2211,7 +2346,7 @@ mod tests {
         assert_eq!(app.store.comment("hello", "en"), Some("Greeting"));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-        app.comment_input.clear();
+        app.comment_input = TextAreaState::empty();
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.store.comment("hello", "en"), None);
     }

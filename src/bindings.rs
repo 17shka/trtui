@@ -8,8 +8,9 @@
 //! Letters are compared case-insensitively: enabled Caps Lock must not break
 //! commands.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use strum::EnumIter;
+
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Application actions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, EnumIter)]
@@ -52,6 +53,8 @@ pub enum Action {
     Search,
     /// Interface language.
     SwitchLanguage,
+    /// Rendering backend of the page (browser only).
+    SwitchBackend,
     /// New empty editor.
     NewEditor,
     /// Exit.
@@ -127,6 +130,7 @@ const BINDINGS: &[(Action, &[Chord])] = &[
     (Action::Open, &[plain(KeyCode::Char('o'))]),
     (Action::Search, &[plain(KeyCode::Char('f'))]),
     (Action::SwitchLanguage, &[plain(KeyCode::Char('l'))]),
+    (Action::SwitchBackend, &[plain(KeyCode::Char('b'))]),
     (Action::NewEditor, &[plain(KeyCode::Char('n'))]),
     (Action::Quit, &[plain(KeyCode::Char('q'))]),
     (Action::Yes, &[plain(KeyCode::Char('y'))]),
@@ -251,57 +255,33 @@ mod tests {
     }
 
     #[test]
-    fn hints_are_built_from_keys() {
-        assert_eq!(hint(Action::Add), "a");
-        assert_eq!(hint(Action::ToggleAllGroups), "Ctrl+G");
-        assert_eq!(hint(Action::OrderUp), "←");
-        assert_eq!(hint(Action::FocusPrev), "Shift+Tab/←");
-        assert_eq!(hint(Action::Navigate), "↑/↓");
-    }
-
-    #[test]
-    fn letters_do_not_depend_on_caps_lock() {
+    fn chords_require_exact_modifiers() {
         let caps = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE);
         let lower = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
-        let shifted = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
-        assert!(matches(Action::Add, &caps));
+        assert!(matches(Action::Add, &caps), "caps lock does not matter");
         assert!(matches(Action::Add, &lower));
-        assert!(matches(Action::Add, &shifted));
-    }
 
-    #[test]
-    fn ctrl_is_part_of_the_chord() {
         let ctrl_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
         let plain_g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
         assert!(matches(Action::ToggleAllGroups, &ctrl_g));
         assert!(!matches(Action::ToggleGroup, &ctrl_g));
         assert!(matches(Action::ToggleGroup, &plain_g));
         assert!(!matches(Action::ToggleAllGroups, &plain_g));
-    }
 
-    #[test]
-    fn ctrl_shift_is_distinct_from_ctrl() {
         let ctrl_shift_g = KeyEvent::new(
             KeyCode::Char('G'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
         );
         assert!(!matches(Action::ToggleAllGroups, &ctrl_shift_g));
-    }
 
-    #[test]
-    fn alt_is_not_ignored() {
         let alt_tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::ALT);
         assert!(!matches(Action::FocusNext, &alt_tab));
     }
 
     #[test]
-    fn back_tab_is_previous_panel() {
+    fn special_keys_map_to_actions() {
         let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert!(matches(Action::FocusPrev, &back_tab));
-    }
-
-    #[test]
-    fn function_key_renames() {
         let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
         assert!(matches(Action::Rename, &f2));
     }

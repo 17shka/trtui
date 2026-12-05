@@ -1167,9 +1167,7 @@ fn spans_with_placeholders(text: &str, style: Style) -> Vec<Span<'static>> {
 
 /// Comment lines with a `#` prefix, wrapped to the panel width.
 fn comment_lines(comment: &str, width: usize, indent: &str) -> Vec<Line<'static>> {
-    let style = Style::default()
-        .fg(Color::Cyan)
-        .add_modifier(Modifier::ITALIC);
+    let style = Style::default().fg(Color::Cyan);
     let available = width
         .saturating_sub(UnicodeWidthStr::width(indent) + 2)
         .max(1);

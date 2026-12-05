@@ -26,7 +26,7 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::app::App;
 use crate::dialog;
 use crate::i18n;
-use crate::input::KeyEvent;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::ui;
 
 /// The element the terminal is rendered into.
@@ -53,13 +53,9 @@ pub fn run() -> io::Result<()> {
 /// Builds the editor and starts the render loop.
 fn start() -> io::Result<()> {
     let (locales, ui_lang) = i18n::init();
-    // The empty catalog starts with the interface languages as its own.
-    let app = Rc::new(RefCell::new(App::new(
-        None,
-        &locales,
-        locales.clone(),
-        ui_lang,
-    )));
+    // Like the desktop build without a path argument, the page starts empty:
+    // the interface languages only appear in the language switch menu.
+    let app = Rc::new(RefCell::new(App::new(None, &[], locales, ui_lang)));
 
     let mut session = Session::new(app)?;
     session.focus();
@@ -114,8 +110,12 @@ struct Session {
     terminal: Box<dyn WebTerminal>,
     /// Raised by the resize listener, consumed by the next frame.
     resized: Rc<Cell<bool>>,
+    /// Wheel delta collected by the listener, consumed once per frame.
+    wheel: Rc<Cell<f64>>,
     /// Keeps the resize listener alive for the whole session.
     _resize_listener: ResizeListener,
+    /// Keeps the wheel listener alive for the whole session.
+    _wheel_listener: WheelListener,
 }
 
 impl Session {
@@ -126,11 +126,15 @@ impl Session {
 
         let resized = Rc::new(Cell::new(false));
         let listener = ResizeListener::new(Rc::clone(&resized))?;
+        let wheel = Rc::new(Cell::new(0.0));
+        let wheel_listener = WheelListener::new(Rc::clone(&wheel))?;
         Ok(Self {
             app,
             terminal,
             resized,
+            wheel,
             _resize_listener: listener,
+            _wheel_listener: wheel_listener,
         })
     }
 
@@ -149,10 +153,31 @@ impl Session {
         if focus_dropped() {
             self.focus();
         }
+        self.scroll_with_wheel();
         let resized = self.resized.replace(false);
         if let Err(err) = self.terminal.draw_frame(&self.app, resized) {
             report(&err);
         }
+    }
+
+    /// Moves the selection one row for wheel activity collected since the last
+    /// frame.
+    ///
+    /// The desktop loop merges a whole batch of scroll events into a single step;
+    /// doing the same here keeps one notch at one row, whatever the browser
+    /// reports for it.
+    fn scroll_with_wheel(&mut self) {
+        let delta = self.wheel.replace(0.0);
+        if delta == 0.0 {
+            return;
+        }
+        // A positive delta scrolls down.
+        let code = if delta > 0.0 {
+            KeyCode::Down
+        } else {
+            KeyCode::Up
+        };
+        send_key(&self.app, KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     /// Moves the keyboard focus to the terminal.
@@ -408,6 +433,35 @@ impl ResizeListener {
     }
 }
 
+/// Turns page wheel events into selection steps.
+///
+/// Ratzilla delivers only key presses, so the wheel is listened to on the page
+/// area itself; the delta is collected here and applied once per frame.
+struct WheelListener {
+    /// Dropping the closure unregisters the listener.
+    _callback: Closure<dyn FnMut(web::Event)>,
+}
+
+impl WheelListener {
+    /// Accumulates the wheel delta of the page area into `pending`.
+    fn new(pending: Rc<Cell<f64>>) -> io::Result<Self> {
+        let root = root()?;
+        let callback = Closure::<dyn FnMut(web::Event)>::new(move |event: web::Event| {
+            let Ok(wheel) = event.dyn_into::<web::WheelEvent>() else {
+                return;
+            };
+            wheel.prevent_default();
+            // Only the sign matters: one row per frame, like a desktop batch.
+            pending.set(pending.get() + wheel.delta_y());
+        });
+        root.add_event_listener_with_callback("wheel", callback.as_ref().unchecked_ref())
+            .map_err(js_error)?;
+        Ok(Self {
+            _callback: callback,
+        })
+    }
+}
+
 /// Draws the editor, or the final screen after a quit.
 fn render(frame: &mut Frame, app: &Rc<RefCell<App>>) {
     match app.try_borrow() {
@@ -420,9 +474,13 @@ fn render(frame: &mut Frame, app: &Rc<RefCell<App>>) {
 
 /// Handles a browser key press and asks for a dialog the editor requested.
 fn on_key(app: &Rc<RefCell<App>>, event: ratzilla::event::KeyEvent) {
-    let Some(key) = KeyEvent::from_web(event) else {
-        return;
-    };
+    if let Some(key) = KeyEvent::from_web(event) {
+        send_key(app, key);
+    }
+}
+
+/// Passes a key press to the editor and asks for a dialog it requested.
+fn send_key(app: &Rc<RefCell<App>>, key: KeyEvent) {
     let action = {
         let Ok(mut state) = app.try_borrow_mut() else {
             return;

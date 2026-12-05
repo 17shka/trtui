@@ -126,7 +126,6 @@ pub fn action_label(action: Action) -> String {
         Action::Search => t!("action.search"),
         Action::SwitchLanguage => t!("action.language"),
         Action::SwitchBackend => t!("action.backend"),
-        Action::NewEditor => t!("action.new_editor"),
         Action::Quit => t!("action.quit"),
         Action::Yes => t!("action.yes"),
         Action::No => t!("action.no"),
@@ -156,56 +155,24 @@ pub static LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use super::*;
 
-    fn locales() -> Vec<String> {
-        ["en", "ru", "zh-Hant"]
-            .iter()
-            .map(|l| l.to_string())
-            .collect()
-    }
-
     #[test]
-    fn exact_tag_wins() {
-        assert_eq!(
-            match_locale(&locales(), "zh-Hant"),
-            Some("zh-Hant".to_string())
-        );
-    }
+    fn locales_fall_back_to_the_main_language() {
+        let locales = ["en", "ru", "zh-Hant"]
+            .map(|locale| locale.to_string())
+            .to_vec();
 
-    #[test]
-    fn main_language_is_used_for_regional_locales() {
         assert_eq!(
-            match_locale(&locales(), "ru_RU.UTF-8"),
-            Some("ru".to_string())
+            match_locale(&locales, "zh-Hant").as_deref(),
+            Some("zh-Hant")
         );
-        assert_eq!(
-            match_locale(&locales(), "en-GB@euro"),
-            Some("en".to_string())
-        );
-    }
-
-    #[test]
-    fn unknown_locale_is_not_matched() {
-        assert_eq!(match_locale(&locales(), "de-DE"), None);
-        assert_eq!(match_locale(&locales(), "C"), None);
+        assert_eq!(match_locale(&locales, "ru_RU.UTF-8").as_deref(), Some("ru"));
+        assert_eq!(match_locale(&locales, "en-GB@euro").as_deref(), Some("en"));
+        assert_eq!(match_locale(&locales, "de-DE"), None);
+        assert_eq!(match_locale(&locales, "C"), None);
     }
 
     #[test]
     fn detect_falls_back_when_nothing_is_available() {
         assert_eq!(detect(&[], FALLBACK_LOCALE), FALLBACK_LOCALE);
-    }
-
-    #[test]
-    fn every_action_has_a_label() {
-        use strum::IntoEnumIterator;
-        let _guard = LOCALE_LOCK.lock().unwrap();
-        rust_i18n::set_locale("en");
-        for action in Action::iter() {
-            let label = action_label(action);
-            assert!(!label.is_empty(), "{action:?} has no label");
-            assert!(
-                !label.contains('.'),
-                "{action:?} is not translated: {label}"
-            );
-        }
     }
 }

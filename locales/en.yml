@@ -32,7 +32,6 @@ action:
   "no": "no"
   language: language
   backend: backend
-  new_editor: new editor
   priority_up: higher
   priority_down: lower
   comment: comment
@@ -86,6 +85,7 @@ msg:
   web_failed: Could not start the editor in this browser
   backend_failed: Cannot switch to the %{name} backend
 open:
+  choice_new: New empty
   choice_file: File
   choice_folder: Folder
   choice_builtin: Interface strings

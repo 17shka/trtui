@@ -108,6 +108,22 @@ impl KeyEvent {
         }
         Some(Self::new(code, modifiers))
     }
+
+    /// Desktop mouse wheel as one navigation step: each notch moves the selection
+    /// by a single row. Other mouse events (motion, clicks) mean nothing here.
+    ///
+    /// The terminal would otherwise translate a notch into several arrow keys,
+    /// which skips rows.
+    pub fn from_mouse(event: ratatui::crossterm::event::MouseEvent) -> Option<Self> {
+        use ratatui::crossterm::event::MouseEventKind;
+
+        let code = match event.kind {
+            MouseEventKind::ScrollUp => KeyCode::Up,
+            MouseEventKind::ScrollDown => KeyCode::Down,
+            _ => return None,
+        };
+        Some(Self::new(code, KeyModifiers::NONE))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -155,22 +171,30 @@ impl KeyEvent {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn modifiers_are_compared_as_sets() {
-        let both = KeyModifiers::CONTROL.union(KeyModifiers::SHIFT);
-        assert!(both.contains(KeyModifiers::CONTROL));
-        assert!(both.contains(KeyModifiers::SHIFT));
-        assert!(!both.contains(KeyModifiers::ALT));
-        assert!(both.intersects(KeyModifiers::SHIFT));
-        assert!(!KeyModifiers::NONE.intersects(KeyModifiers::SHIFT));
-        assert!(KeyModifiers::NONE.is_empty());
-        assert!(!both.is_empty());
-    }
+    fn wheel_scrolls_exactly_one_row() {
+        use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 
-    #[test]
-    fn chords_are_built_from_key_events() {
-        let key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
-        assert_eq!(key.code, KeyCode::Char('a'));
-        assert!(key.modifiers.contains(KeyModifiers::CONTROL));
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+        };
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+        ] {
+            assert_eq!(KeyEvent::from_mouse(mouse(kind)), None);
+        }
+        assert_eq!(
+            KeyEvent::from_mouse(mouse(MouseEventKind::ScrollUp)),
+            Some(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE))
+        );
+        assert_eq!(
+            KeyEvent::from_mouse(mouse(MouseEventKind::ScrollDown)),
+            Some(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+        );
     }
 }

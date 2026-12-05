@@ -33,7 +33,6 @@ action:
   "no": нет
   language: язык
   backend: бэкенд
-  new_editor: новый редактор
   priority_up: выше
   priority_down: ниже
   comment: комментарий
@@ -87,6 +86,7 @@ msg:
   web_failed: Не удалось запустить редактор в этом браузере
   backend_failed: Не удалось переключиться на бэкенд %{name}
 open:
+  choice_new: Новый пустой
   choice_file: Файл
   choice_folder: Папка
   choice_builtin: Строки интерфейса

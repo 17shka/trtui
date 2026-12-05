@@ -222,13 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn yaml11_booleans_are_quoted_as_keys_and_values() {
+    fn yaml11_words_are_quoted_as_keys_and_values() {
         let text = to_string(&map(&[("on", "off"), ("Yes", "NO"), ("y", "n")])).unwrap();
         assert_eq!(text, "\"on\": \"off\"\n\"Yes\": \"NO\"\n\"y\": \"n\"\n");
-    }
 
-    #[test]
-    fn null_merge_and_value_keys_are_quoted() {
         let text = to_string(&map(&[("null", "~"), ("<<", "="), ("NULL", "x")])).unwrap();
         assert_eq!(text, "\"null\": \"~\"\n\"<<\": \"=\"\n\"NULL\": x\n");
     }

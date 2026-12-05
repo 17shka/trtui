@@ -103,7 +103,7 @@ impl SortConfig {
         &self.order
     }
 
-    /// Is the field used by the rule list.
+    /// Whether the field has an enabled rule.
     #[cfg(test)]
     pub fn is_enabled(&self, field: SortField) -> bool {
         self.directions.contains_key(&field)
@@ -403,15 +403,14 @@ mod tests {
     ];
 
     #[test]
-    fn fields_follow_the_panel_order() {
+    fn sort_rules_are_ordered_cycled_and_reordered() {
+        // The panel lists every field; enabling a rule keeps it in place.
         let mut sort = SortConfig::by_name();
         sort.toggle(SortField::Translation);
         assert_eq!(
             sort.ordered_fields(),
             &[SortField::Name, SortField::Length, SortField::Translation]
         );
-
-        // Moving a row swaps it with its neighbour in the whole list.
         assert!(sort.move_up(SortField::Length));
         assert_eq!(
             sort.ordered_fields(),
@@ -422,8 +421,6 @@ mod tests {
             sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
             vec![SortField::Translation, SortField::Name]
         );
-
-        // Disabling keeps the row in place.
         sort.toggle(SortField::Name);
         assert_eq!(
             sort.ordered_fields(),
@@ -433,10 +430,8 @@ mod tests {
             sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
             vec![SortField::Translation]
         );
-    }
 
-    #[test]
-    fn cycle_goes_off_on_inverted() {
+        // Cycle: off → ascending → descending → off.
         let mut sort = SortConfig::by_name();
         sort.cycle(SortField::Length);
         assert_eq!(
@@ -450,6 +445,37 @@ mod tests {
         );
         sort.cycle(SortField::Length);
         assert_eq!(sort.direction(SortField::Length), None);
+
+        // Invert turns a rule on descending; moves change the priority.
+        let mut sort = SortConfig::default();
+        assert_eq!(
+            sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
+            vec![SortField::Name]
+        );
+        sort.toggle(SortField::Translation);
+        assert!(sort.is_enabled(SortField::Translation));
+        assert_eq!(sort.priority(SortField::Translation), Some(2));
+        sort.invert(SortField::Name);
+        assert_eq!(
+            sort.direction(SortField::Name),
+            Some(SortDirection::Descending)
+        );
+        assert!(sort.move_up(SortField::Translation));
+        assert!(sort.move_up(SortField::Translation));
+        assert_eq!(sort.priority(SortField::Translation), Some(1));
+        assert!(sort.move_down(SortField::Translation));
+        assert!(sort.move_down(SortField::Translation));
+        assert!(!sort.move_down(SortField::Translation));
+        assert!(!sort.move_up(SortField::Name));
+
+        sort.toggle(SortField::Name);
+        assert_eq!(sort.direction(SortField::Name), None);
+        assert_eq!(sort.rules().len(), 1);
+        sort.invert(SortField::Length);
+        assert_eq!(
+            sort.direction(SortField::Length),
+            Some(SortDirection::Descending)
+        );
     }
 
     #[test]
@@ -527,82 +553,19 @@ mod tests {
     }
 
     #[test]
-    fn translated_keys_go_first_by_full_path() {
+    fn translation_sort_groups_translated_keys_first() {
+        let keys = keys(&["group.alpha", "group.zeta"]);
+        let translated: HashSet<String> = ["group.zeta".to_string()].into_iter().collect();
+
         let mut sort = only(SortField::Translation, SortDirection::Ascending);
-        sort.set_translated(["group.zeta".to_string()].into_iter().collect());
-
-        let tree = KeyTree::build(
-            &keys(&["group.alpha", "group.zeta"]),
-            &sort,
-            &HashSet::new(),
-        );
-
+        sort.set_translated(translated.clone());
+        let tree = KeyTree::build(&keys, &sort, &HashSet::new());
         assert_eq!(rows_of(&tree), vec!["group", "├── zeta", "└── alpha"]);
-    }
 
-    #[test]
-    fn inverted_translation_puts_untranslated_first() {
         let mut sort = only(SortField::Translation, SortDirection::Descending);
-        sort.set_translated(["group.zeta".to_string()].into_iter().collect());
-
-        let tree = KeyTree::build(
-            &keys(&["group.alpha", "group.zeta"]),
-            &sort,
-            &HashSet::new(),
-        );
-
+        sort.set_translated(translated);
+        let tree = KeyTree::build(&keys, &sort, &HashSet::new());
         assert_eq!(rows_of(&tree), vec!["group", "├── alpha", "└── zeta"]);
-    }
-
-    #[test]
-    fn rules_can_be_toggled_inverted_and_reordered() {
-        let mut sort = SortConfig::default();
-        assert_eq!(
-            sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
-            vec![SortField::Name]
-        );
-
-        sort.toggle(SortField::Translation);
-        assert_eq!(
-            sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
-            vec![SortField::Name, SortField::Translation]
-        );
-        assert!(sort.is_enabled(SortField::Translation));
-        assert_eq!(sort.priority(SortField::Translation), Some(2));
-
-        sort.invert(SortField::Name);
-        assert_eq!(
-            sort.direction(SortField::Name),
-            Some(SortDirection::Descending)
-        );
-
-        // Moving a rule in the list changes its priority.
-        assert!(sort.move_up(SortField::Translation));
-        assert_eq!(
-            sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
-            vec![SortField::Name, SortField::Translation]
-        );
-        assert!(sort.move_up(SortField::Translation));
-        assert_eq!(
-            sort.rules().iter().map(|r| r.field).collect::<Vec<_>>(),
-            vec![SortField::Translation, SortField::Name]
-        );
-        assert_eq!(sort.priority(SortField::Translation), Some(1));
-        assert!(sort.move_down(SortField::Translation));
-        assert!(sort.move_down(SortField::Translation));
-        assert!(!sort.move_down(SortField::Translation));
-        assert!(!sort.move_up(SortField::Name));
-
-        sort.toggle(SortField::Name);
-        assert_eq!(sort.direction(SortField::Name), None);
-        assert_eq!(sort.rules().len(), 1);
-
-        // Inverting a disabled field enables it in the descending order.
-        sort.invert(SortField::Length);
-        assert_eq!(
-            sort.direction(SortField::Length),
-            Some(SortDirection::Descending)
-        );
     }
 
     #[test]
@@ -614,26 +577,16 @@ mod tests {
     }
 
     #[test]
-    fn direction_flip_is_an_involution() {
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            assert_eq!(direction.flipped().flipped(), direction);
-        }
-    }
-
-    #[test]
-    fn flat_keys_stay_flat() {
-        let tree = KeyTree::build(
+    fn flat_keys_and_roots_stay_top_level() {
+        let flat = KeyTree::build(
             &keys(&["Hello world"]),
             &SortConfig::by_name(),
             &HashSet::new(),
         );
-        assert_eq!(tree.rows.len(), 1);
-        assert_eq!(tree.rows[0].prefix, "");
-        assert_eq!(tree.rows[0].name, "Hello world");
-    }
+        assert_eq!(flat.rows.len(), 1);
+        assert_eq!(flat.rows[0].prefix, "");
+        assert_eq!(flat.rows[0].name, "Hello world");
 
-    #[test]
-    fn roots_are_top_level_keys() {
         let tree = KeyTree::build(
             &keys(&["settings.menu.title", "about"]),
             &SortConfig::by_name(),

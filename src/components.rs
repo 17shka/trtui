@@ -1,9 +1,10 @@
 //! Dialog widgets.
 //!
-//! The input dialogs need a cursor-aware text view and a multi-line comment
-//! editor with their states. These are kept here instead of a widget crate: the
-//! usual one (`ratatui-interact`) depends on `crossterm` and therefore does not
-//! build for the web. The choice lists are plain `ratatui` lists.
+//! One cursor-aware text view serves every text field: the compact search
+//! bar (a single horizontally scrolled line) and the expanded multi-line
+//! comment editor. It is kept here instead of a widget crate because the usual
+//! one (`ratatui-interact`) depends on `crossterm` and therefore does not build
+//! for the web. The choice lists are plain `ratatui` lists.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -50,113 +51,9 @@ fn wrapped_rows(line: &str, width: usize) -> usize {
     line.chars().count().div_ceil(width.max(1)).max(1)
 }
 
-/// Single-line input: text and cursor.
-#[derive(Clone, Debug, Default)]
-pub struct InputState {
-    pub text: String,
-    /// Cursor position in characters from the start.
-    pub cursor_pos: usize,
-    /// Whether the cursor is drawn.
-    pub focused: bool,
-}
-
-impl InputState {
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Input with the cursor at the end of the text.
-    pub fn new(text: &str) -> Self {
-        Self {
-            text: text.to_string(),
-            cursor_pos: text.chars().count(),
-            focused: false,
-        }
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    pub fn insert_char(&mut self, ch: char) {
-        let at = byte_index(&self.text, self.cursor_pos);
-        self.text.insert(at, ch);
-        self.cursor_pos += 1;
-    }
-
-    pub fn delete_char_backward(&mut self) {
-        if self.cursor_pos == 0 {
-            return;
-        }
-        self.cursor_pos -= 1;
-        let at = byte_index(&self.text, self.cursor_pos);
-        self.text.remove(at);
-    }
-
-    pub fn delete_char_forward(&mut self) {
-        if self.cursor_pos >= self.text.chars().count() {
-            return;
-        }
-        let at = byte_index(&self.text, self.cursor_pos);
-        self.text.remove(at);
-    }
-
-    /// Deletes the word before the cursor.
-    pub fn delete_word_backward(&mut self) {
-        let end = self.cursor_pos;
-        self.move_word_left();
-        let start = self.cursor_pos;
-        let (from, to) = (byte_index(&self.text, start), byte_index(&self.text, end));
-        self.text.replace_range(from..to, "");
-    }
-
-    pub fn move_left(&mut self) {
-        self.cursor_pos = self.cursor_pos.saturating_sub(1);
-    }
-
-    pub fn move_right(&mut self) {
-        self.cursor_pos = (self.cursor_pos + 1).min(self.text.chars().count());
-    }
-
-    pub fn move_home(&mut self) {
-        self.cursor_pos = 0;
-    }
-
-    pub fn move_end(&mut self) {
-        self.cursor_pos = self.text.chars().count();
-    }
-
-    /// Moves the cursor to the start of the previous word.
-    pub fn move_word_left(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        self.cursor_pos = word_start(&chars, self.cursor_pos);
-    }
-
-    /// Moves the cursor past the current word and the spaces after it.
-    pub fn move_word_right(&mut self) {
-        let chars: Vec<char> = self.text.chars().collect();
-        self.cursor_pos = word_end(&chars, self.cursor_pos);
-    }
-}
-
-/// Helpers used by the rendering tests only.
-#[cfg(test)]
-impl InputState {
-    /// Types the text at the cursor.
-    pub fn insert_str(&mut self, text: &str) {
-        for ch in text.chars() {
-            self.insert_char(ch);
-        }
-    }
-
-    /// Replaces the text and puts the cursor at its end.
-    pub fn set_text(&mut self, text: &str) {
-        self.text = text.to_string();
-        self.cursor_pos = self.text.chars().count();
-    }
-}
-
-/// Multi-line text: lines and a cursor.
+/// Text view state: lines and a cursor.
+///
+/// Single-line fields (search, dialogs) keep one line and use `cursor_col`.
 #[derive(Clone, Debug, Default)]
 pub struct TextAreaState {
     pub lines: Vec<String>,
@@ -427,12 +324,16 @@ pub fn picker_list<'a>(items: impl IntoIterator<Item = &'a str>) -> List<'a> {
         .highlight_style(selected_style())
 }
 
-/// Text view with a cursor; long lines are wrapped.
+/// Text view with a cursor.
+///
+/// By default long lines wrap and the area grows. In `compact` mode the area
+/// shows a single line and scrolls horizontally to keep the cursor in view.
 pub struct TextArea<'a> {
     label: Option<&'a str>,
     placeholder: Option<&'a str>,
     border: bool,
     border_color: Color,
+    compact: bool,
 }
 
 impl<'a> TextArea<'a> {
@@ -442,6 +343,7 @@ impl<'a> TextArea<'a> {
             placeholder: None,
             border: true,
             border_color: Color::DarkGray,
+            compact: false,
         }
     }
 
@@ -464,6 +366,12 @@ impl<'a> TextArea<'a> {
 
     pub fn border_color(mut self, color: Color) -> Self {
         self.border_color = color;
+        self
+    }
+
+    /// Single-line mode: no wrapping, horizontal scroll to the cursor.
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -507,10 +415,15 @@ impl StatefulWidget for TextArea<'_> {
             );
         }
 
+        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
+        if self.compact {
+            render_compact(state, inner, buf, cursor_style);
+            return;
+        }
+
         let cursor_row = state.cursor_row(width);
         let height = inner.height as usize;
         let first = cursor_row.saturating_sub(height.saturating_sub(1));
-        let cursor_style = Style::default().add_modifier(Modifier::REVERSED);
         for index in first..first + height {
             let y = inner.y + (index - first) as u16;
             if y >= inner.bottom() {
@@ -538,17 +451,41 @@ impl StatefulWidget for TextArea<'_> {
     }
 }
 
+/// Draws the cursor line on one row, scrolled horizontally so the cursor shows.
+fn render_compact(state: &TextAreaState, inner: Rect, buf: &mut Buffer, cursor_style: Style) {
+    let width = inner.width as usize;
+    let text = state
+        .lines
+        .get(state.cursor_line)
+        .map_or("", String::as_str);
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = state.cursor_col.min(chars.len());
+    // One trailing cell after the last character keeps the cursor visible at the end.
+    let offset = (cursor + 1).saturating_sub(width);
+    for (index, ch) in chars.iter().skip(offset).take(width).enumerate() {
+        buf[(inner.x + index as u16, inner.y)]
+            .set_char(*ch)
+            .set_style(Style::default());
+    }
+    if state.focused {
+        let x = inner.x + (cursor - offset) as u16;
+        if x < inner.right() {
+            buf[(x, inner.y)].set_style(cursor_style);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn input_inserts_and_deletes_at_the_cursor() {
-        let mut input = InputState::new("abc");
-        input.move_home();
+        let mut input = TextAreaState::new("abc");
+        input.move_line_start();
         input.insert_char('X');
         assert_eq!(input.text(), "Xabc");
-        assert_eq!(input.cursor_pos, 1);
+        assert_eq!(input.cursor_col, 1);
         input.delete_char_backward();
         assert_eq!(input.text(), "abc");
         input.delete_char_forward();
@@ -557,16 +494,15 @@ mod tests {
 
     #[test]
     fn input_words_are_moved_over_and_deleted() {
-        let mut input = InputState::new("one two three");
+        let mut input = TextAreaState::new("one two three");
         input.move_word_left();
-        assert_eq!(input.cursor_pos, 8);
+        assert_eq!(input.cursor_col, 8);
         input.delete_word_backward();
-        // The word before the cursor and its trailing space go away.
         assert_eq!(input.text(), "one three");
-        assert_eq!(input.cursor_pos, 4);
-        input.move_home();
+        assert_eq!(input.cursor_col, 4);
+        input.move_line_start();
         input.move_word_right();
-        assert_eq!(input.cursor_pos, 4);
+        assert_eq!(input.cursor_col, 4);
     }
 
     #[test]

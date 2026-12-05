@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -6,7 +7,7 @@ use rust_i18n::{set_locale, t};
 use strum::IntoEnumIterator;
 
 use crate::bindings::{self, Action};
-use crate::components::{InputState, TextAreaState};
+use crate::components::TextAreaState;
 use crate::i18n;
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::store::{Format, Store, StoreError};
@@ -38,9 +39,12 @@ pub enum PanelOrder {
 
 impl PanelOrder {
     /// Panels in screen order.
+    ///
+    /// In «languages → keys» the keys and their translations of the selected
+    /// language share one table, so there are only two panels.
     fn panels(self) -> &'static [Panel] {
         match self {
-            PanelOrder::LanguagesFirst => &[Panel::Languages, Panel::Keys, Panel::Translations],
+            PanelOrder::LanguagesFirst => &[Panel::Languages, Panel::Keys],
             PanelOrder::KeysFirst => &[Panel::Keys, Panel::Languages, Panel::Translations],
         }
     }
@@ -52,7 +56,7 @@ pub struct Search {
     /// Current active search panel (cursor and input are here).
     pub panel: Panel,
     /// Search query of every panel.
-    inputs: HashMap<Panel, InputState>,
+    inputs: HashMap<Panel, TextAreaState>,
     /// Search is fixed: characters are not typed, only navigation.
     pub fixed: bool,
 }
@@ -60,7 +64,7 @@ pub struct Search {
 impl Search {
     /// Search starting on the given panel.
     pub fn new(panel: Panel) -> Self {
-        let inputs = Panel::iter().map(|p| (p, InputState::empty())).collect();
+        let inputs = Panel::iter().map(|p| (p, TextAreaState::empty())).collect();
         Self {
             panel,
             inputs,
@@ -72,18 +76,20 @@ impl Search {
     pub fn query(&self, panel: Panel) -> &str {
         self.inputs
             .get(&panel)
-            .map(InputState::text)
-            .unwrap_or_default()
+            .and_then(|input| input.lines.first())
+            .map_or("", String::as_str)
     }
 
     /// Input field of a panel: text and cursor.
-    pub fn input(&self, panel: Panel) -> Option<&InputState> {
+    pub fn input(&self, panel: Panel) -> Option<&TextAreaState> {
         self.inputs.get(&panel)
     }
 
     /// Editable query of a panel.
-    pub fn query_mut(&mut self, panel: Panel) -> &mut InputState {
-        self.inputs.entry(panel).or_default()
+    pub fn query_mut(&mut self, panel: Panel) -> &mut TextAreaState {
+        self.inputs
+            .entry(panel)
+            .or_insert_with(TextAreaState::empty)
     }
 }
 
@@ -179,8 +185,9 @@ pub enum Mode {
     Comment(CommentTarget),
 }
 
-/// Open source choices: a file, a folder or the built-in interface strings.
-const OPEN_CHOICES: usize = 3;
+/// Open source choices: a new empty editor, a file, a folder or the built-in
+/// interface strings.
+const OPEN_CHOICES: usize = 4;
 
 /// What a picker should do after a key press.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -197,7 +204,7 @@ pub enum PickerOutcome {
 /// the query text and the highlighted index. The list is clamped when it is
 /// rendered, so the index may point past the last item while the query changes.
 pub struct Picker {
-    pub query: InputState,
+    pub query: TextAreaState,
     pub state: ListState,
 }
 
@@ -205,7 +212,7 @@ impl Picker {
     /// Picker with the initially highlighted item.
     pub fn new(selected: usize) -> Self {
         Self {
-            query: InputState::empty(),
+            query: TextAreaState::empty(),
             state: ListState::default().with_selected(Some(selected)),
         }
     }
@@ -219,7 +226,11 @@ impl Picker {
     }
 
     /// Handles a key press. `None` means the key was consumed without closing.
-    pub fn handle_key(&mut self, key: &KeyEvent) -> Option<PickerOutcome> {
+    ///
+    /// `len` is the number of visible items: ratatui's `select_next`/`select_previous`
+    /// cannot clamp without it, so the selection is clamped here — otherwise it
+    /// could move past the last item and the next `previous` press would stay put.
+    pub fn handle_key(&mut self, key: &KeyEvent, len: usize) -> Option<PickerOutcome> {
         if bindings::matches(Action::Cancel, key) {
             return Some(PickerOutcome::Cancel);
         }
@@ -231,6 +242,7 @@ impl Picker {
             Some(_) => self.state.select_next(),
             None => handle_query_input(&mut self.query, key),
         }
+        self.state.select(Some(self.selected(len)));
         None
     }
 }
@@ -258,6 +270,30 @@ pub struct TrRow {
     pub state: TranslationState,
 }
 
+/// Scroll positions of the scrolling panels, kept between frames.
+///
+/// Rendering only borrows the app immutably, so the offsets are updated through
+/// `Cell`. An offset is the first visible line, so a multi-line comment scrolls a
+/// line at a time instead of jumping in as a block; a panel keeps its position and
+/// moves only when the cursor's key line reaches the top or bottom edge.
+#[derive(Default)]
+pub struct ScrollOffsets {
+    languages: Cell<usize>,
+    keys: Cell<usize>,
+}
+
+impl ScrollOffsets {
+    /// First visible line of the language list (and the translations paired with it).
+    pub fn languages(&self) -> &Cell<usize> {
+        &self.languages
+    }
+
+    /// First visible line of the key tree (and the merged keys/translations table).
+    pub fn keys(&self) -> &Cell<usize> {
+        &self.keys
+    }
+}
+
 pub struct App {
     pub store: Store,
     pub tree: KeyTree,
@@ -268,7 +304,7 @@ pub struct App {
     pub lang_idx: usize,
     /// Selected row of the key tree.
     pub key_row: usize,
-    pub input: InputState,
+    pub input: TextAreaState,
     pub mode: Mode,
     /// Whether comments are shown in the panels.
     pub show_comments: bool,
@@ -294,6 +330,8 @@ pub struct App {
     /// Key and language sorting.
     pub key_sort: SortConfig,
     pub lang_sort: SortConfig,
+    /// Scroll positions of the panels.
+    pub scroll: ScrollOffsets,
     /// Active search.
     pub search: Option<Search>,
     /// Request to show the system file dialog.
@@ -438,7 +476,7 @@ impl App {
             order: PanelOrder::LanguagesFirst,
             lang_idx: 0,
             key_row: 0,
-            input: InputState::empty(),
+            input: TextAreaState::empty(),
             mode: Mode::Normal,
             show_comments: true,
             comment_input: TextAreaState::empty(),
@@ -454,6 +492,7 @@ impl App {
             search_saved_collapsed: None,
             key_sort: SortConfig::by_name(),
             lang_sort: SortConfig::by_name(),
+            scroll: ScrollOffsets::default(),
             search: None,
             native: None,
             pending_after_save: None,
@@ -834,35 +873,36 @@ pub(crate) fn filter_by_query<'a>(values: &'a [String], query: &str) -> Vec<&'a 
         .collect()
 }
 
-/// Editing keys shared by the dialog search fields.
-fn handle_query_input(query: &mut InputState, key: &KeyEvent) {
+/// Editing keys shared by every text field: search fields and dialog queries.
+fn handle_query_input(query: &mut TextAreaState, key: &KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Backspace => {
-            query.delete_char_backward();
-        }
-        KeyCode::Delete => {
-            query.delete_char_forward();
-        }
+        KeyCode::Backspace if ctrl => query.delete_word_backward(),
+        KeyCode::Delete if ctrl => query.delete_word_forward(),
+        KeyCode::Backspace => query.delete_char_backward(),
+        KeyCode::Delete => query.delete_char_forward(),
+        KeyCode::Left if ctrl => query.move_word_left(),
+        KeyCode::Right if ctrl => query.move_word_right(),
         KeyCode::Left => query.move_left(),
         KeyCode::Right => query.move_right(),
-        KeyCode::Home => query.move_home(),
-        KeyCode::End => query.move_end(),
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            query.insert_char(ch);
-        }
+        KeyCode::Home => query.move_line_start(),
+        KeyCode::End => query.move_line_end(),
+        KeyCode::Char(ch) if !ctrl => query.insert_char(ch),
         _ => {}
     }
     query.focused = true;
 }
 
 /// Applies the path chosen in a system dialog.
+///
+/// Cancelling an open dialog leaves the open-source menu untouched so the user
+/// can pick another source; a cancelled save drops the deferred action.
 pub(crate) fn apply_dialog_result(app: &mut App, action: NativeAction, path: Option<PathBuf>) {
-    match path {
-        Some(path) => match action {
-            NativeAction::OpenFile | NativeAction::OpenFolder => app.open_path(path),
-            NativeAction::Save(format) => app.save_to(path, format),
-        },
-        None => app.cancel_save(),
+    match (path, action) {
+        (Some(path), NativeAction::OpenFile | NativeAction::OpenFolder) => app.open_path(path),
+        (Some(path), NativeAction::Save(format)) => app.save_to(path, format),
+        (None, NativeAction::Save(_)) => app.cancel_save(),
+        (None, NativeAction::OpenFile | NativeAction::OpenFolder) => {}
     }
 }
 
@@ -919,7 +959,6 @@ impl App {
             (Action::Search, App::start_search),
             (Action::SwitchLanguage, App::start_select_lang),
             (Action::SwitchBackend, App::start_select_backend),
-            (Action::NewEditor, App::start_new_editor),
             (Action::ToggleAllGroups, App::toggle_all_groups),
             (Action::ToggleOrder, App::toggle_order),
             (Action::SortPanel, App::start_sort_panel),
@@ -993,8 +1032,9 @@ impl App {
             PanelOrder::LanguagesFirst => PanelOrder::KeysFirst,
             PanelOrder::KeysFirst => PanelOrder::LanguagesFirst,
         };
-        // If the languages panel is not in the new mode — focus on keys.
-        if self.focus == Panel::Languages && !self.panels().contains(&Panel::Languages) {
+        // Keep the focus on a panel that exists in the new order; the merged
+        // keys/translations panel has no separate translations panel to focus.
+        if !self.panels().contains(&self.focus) {
             self.focus = Panel::Keys;
         }
     }
@@ -1005,7 +1045,6 @@ impl App {
         set_locale(lang);
     }
 
-    /// Opens the interface language selection menu.
     /// Opens the interface language selection menu.
     fn start_select_lang(&mut self) {
         if self.ui_locales.is_empty() {
@@ -1022,9 +1061,7 @@ impl App {
     /// Text typed into the search field of the open menu.
     fn picker_query(&self) -> Option<String> {
         match &self.mode {
-            Mode::SelectLang(picker) | Mode::SelectBackend(picker) => {
-                Some(picker.query.text().to_string())
-            }
+            Mode::SelectLang(picker) | Mode::SelectBackend(picker) => Some(picker.query.text()),
             _ => None,
         }
     }
@@ -1040,7 +1077,7 @@ impl App {
             Mode::SelectLang(picker) | Mode::SelectBackend(picker) => picker,
             _ => return (None, None),
         };
-        let outcome = picker.handle_key(key);
+        let outcome = picker.handle_key(key, values.len());
         (outcome, values.get(picker.selected(values.len())))
     }
 
@@ -1095,7 +1132,7 @@ impl App {
         }
     }
 
-    /// Opens the file/folder choice dialog.
+    /// Opens the open-source menu.
     fn start_open_choice(&mut self) {
         self.mode = Mode::OpenChoice(ListState::default().with_selected(Some(0)));
     }
@@ -1116,19 +1153,25 @@ impl App {
                     Some(_) => state.select_next(),
                     None => {}
                 }
+                // ratatui cannot clamp the selection without the item count.
+                let selected = state.selected().unwrap_or(0).min(OPEN_CHOICES - 1);
+                state.select(Some(selected));
                 None
             };
             (outcome, state.selected().unwrap_or(0).min(OPEN_CHOICES - 1))
         };
         match outcome {
-            Some(PickerOutcome::Apply) => {
-                self.mode = self.base_mode();
-                match index {
-                    0 => self.native = Some(NativeAction::OpenFile),
-                    1 => self.native = Some(NativeAction::OpenFolder),
-                    _ => self.open_builtin(),
+            Some(PickerOutcome::Apply) => match index {
+                0 => self.start_new_editor(),
+                // The menu stays open while the system dialog runs, so cancelling
+                // the dialog returns to it instead of closing everything.
+                1 => self.native = Some(NativeAction::OpenFile),
+                2 => self.native = Some(NativeAction::OpenFolder),
+                _ => {
+                    self.mode = self.base_mode();
+                    self.open_builtin();
                 }
-            }
+            },
             Some(PickerOutcome::Cancel) => self.mode = self.base_mode(),
             None => {}
         }
@@ -1148,7 +1191,9 @@ impl App {
         self.adopt_store(store);
     }
 
-    /// `n` — new empty editor.
+    /// Starts a new empty editor, asking about unsaved changes first.
+    ///
+    /// Reached from the first entry of the open-source menu.
     fn start_new_editor(&mut self) {
         if self.dirty {
             self.mode = Mode::Confirm(ConfirmKind::NewEditor);
@@ -1342,7 +1387,7 @@ impl App {
     }
 
     fn start_input(&mut self, kind: InputKind, initial: &str) {
-        self.input = InputState::new(initial);
+        self.input = TextAreaState::new(initial);
         self.input.focused = true;
         self.mode = Mode::Input(kind);
     }
@@ -1427,7 +1472,7 @@ impl App {
     /// Handles the format selection dialog.
     fn handle_format(&mut self, key: KeyEvent) {
         let query = match &self.mode {
-            Mode::Format(picker) => picker.query.text().to_string(),
+            Mode::Format(picker) => picker.query.text(),
             _ => return,
         };
         let formats = Format::matching(&query);
@@ -1435,7 +1480,7 @@ impl App {
             let Mode::Format(picker) = &mut self.mode else {
                 return;
             };
-            let outcome = picker.handle_key(&key);
+            let outcome = picker.handle_key(&key, formats.len());
             let chosen = formats.get(picker.selected(formats.len())).copied();
             (outcome, chosen)
         };
@@ -1498,7 +1543,9 @@ impl App {
 
     fn start_edit(&mut self) {
         match self.focus {
-            // In the key tree, a group collapses, a key is renamed.
+            // «languages → keys»: the keys/translations table edits a translation,
+            // a group collapses. «keys → languages»: the key tree renames.
+            Panel::Keys if self.order == PanelOrder::LanguagesFirst => self.edit_translation_row(),
             Panel::Keys => {
                 let Some(row) = self.selected_key() else {
                     return;
@@ -1511,23 +1558,26 @@ impl App {
                 }
             }
             // In the translations table, a group collapses, a key is edited.
-            Panel::Translations => {
-                let rows = self.tr_rows();
-                if let Some(row) = rows.get(self.tr_selected()).filter(|row| row.is_group) {
-                    let path = row.path.clone();
-                    self.toggle_group(&path);
-                    return;
-                }
-                if let Some((key, lang)) = self.edit_target() {
-                    self.start_translation_edit(key, lang);
-                }
-            }
+            Panel::Translations => self.edit_translation_row(),
             // In the language list, we edit the language name.
             Panel::Languages => {
                 if let Some(lang) = self.selected_lang() {
                     self.start_input(InputKind::RenameLang(lang.clone()), &lang);
                 }
             }
+        }
+    }
+
+    /// Enter on a translations row: a group collapses, a key is edited.
+    fn edit_translation_row(&mut self) {
+        let rows = self.tr_rows();
+        if let Some(row) = rows.get(self.tr_selected()).filter(|row| row.is_group) {
+            let path = row.path.clone();
+            self.toggle_group(&path);
+            return;
+        }
+        if let Some((key, lang)) = self.edit_target() {
+            self.start_translation_edit(key, lang);
         }
     }
 
@@ -1781,29 +1831,14 @@ impl App {
             let Some(input) = self.search_query_mut(panel) else {
                 return;
             };
-            match key.code {
-                KeyCode::Backspace => {
-                    input.delete_char_backward();
-                }
-                KeyCode::Delete => {
-                    input.delete_char_forward();
-                }
-                KeyCode::Left => input.move_left(),
-                KeyCode::Right => input.move_right(),
-                KeyCode::Home => input.move_home(),
-                KeyCode::End => input.move_end(),
-                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    input.insert_char(ch);
-                }
-                _ => {}
-            }
+            handle_query_input(input, &key);
             // Filter is applied immediately, the list is redrawn on the fly.
             self.rebuild_tree();
         }
     }
 
     /// Editable query of the active search panel.
-    fn search_query_mut(&mut self, panel: Panel) -> Option<&mut InputState> {
+    fn search_query_mut(&mut self, panel: Panel) -> Option<&mut TextAreaState> {
         self.search.as_mut().map(|search| search.query_mut(panel))
     }
 
@@ -1831,7 +1866,6 @@ impl App {
 
     /// Handles text input with word navigation.
     fn handle_input(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if bindings::matches(Action::Cancel, &key) {
             self.input.focused = false;
             self.mode = self.base_mode();
@@ -1841,25 +1875,7 @@ impl App {
             self.confirm_input();
             return;
         }
-        match key.code {
-            KeyCode::Left if ctrl => self.input.move_word_left(),
-            KeyCode::Right if ctrl => self.input.move_word_right(),
-            KeyCode::Left => self.input.move_left(),
-            KeyCode::Right => self.input.move_right(),
-            KeyCode::Home => self.input.move_home(),
-            KeyCode::End => self.input.move_end(),
-            KeyCode::Backspace if ctrl => {
-                self.input.delete_word_backward();
-            }
-            KeyCode::Backspace => {
-                self.input.delete_char_backward();
-            }
-            KeyCode::Delete => {
-                self.input.delete_char_forward();
-            }
-            KeyCode::Char(ch) if !ctrl => self.input.insert_char(ch),
-            _ => {}
-        }
+        handle_query_input(&mut self.input, &key);
     }
 
     fn confirm_input(&mut self) {
@@ -1869,7 +1885,7 @@ impl App {
             _ => return,
         };
         self.input.focused = false;
-        let text: String = self.input.text.trim().to_string();
+        let text: String = self.input.text().trim().to_string();
         match kind {
             InputKind::NewKey => {
                 if text.is_empty() {
@@ -2091,56 +2107,43 @@ mod tests {
     }
 
     #[test]
-    fn removing_search_keeps_the_selected_key() {
+    fn leaving_search_keeps_the_selection() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         set_locale("en");
-        let mut app = app(&["en".to_string()]);
-        for key in ["alpha", "beta", "gamma", "delta"] {
-            app.store.add_key(key);
-        }
-        app.rebuild_tree();
-        app.focus = Panel::Keys;
-
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        app.handle_key(press(KeyCode::Char('f')));
-        for ch in ['g', 'a', 'm'] {
-            app.handle_key(press(KeyCode::Char(ch)));
-        }
-        // Fix the query, mark the only match, then leave the search.
-        app.handle_key(press(KeyCode::Enter));
-        assert_eq!(
-            app.selected_key().map(|row| row.path.as_str()),
-            Some("gamma")
-        );
-        app.handle_key(press(KeyCode::Char('f')));
-        app.handle_key(press(KeyCode::Esc));
 
-        assert!(app.search.is_none(), "search is closed");
+        let mut key_app = app(&["en".to_string()]);
+        for key in ["alpha", "beta", "gamma", "delta"] {
+            key_app.store.add_key(key);
+        }
+        key_app.rebuild_tree();
+        key_app.focus = Panel::Keys;
+        key_app.handle_key(press(KeyCode::Char('f')));
+        for ch in ['g', 'a', 'm'] {
+            key_app.handle_key(press(KeyCode::Char(ch)));
+        }
+        key_app.handle_key(press(KeyCode::Enter));
+        key_app.handle_key(press(KeyCode::Char('f')));
+        key_app.handle_key(press(KeyCode::Esc));
+
+        assert!(key_app.search.is_none(), "search is closed");
         assert_eq!(
-            app.selected_key().map(|row| row.path.as_str()),
+            key_app.selected_key().map(|row| row.path.as_str()),
             Some("gamma"),
             "the selected key survives the search"
         );
-    }
 
-    #[test]
-    fn removing_search_keeps_the_selected_language() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        set_locale("en");
-        let mut app = app(&["en".to_string(), "de".to_string()]);
-        app.focus = Panel::Languages;
+        let mut langs_app = app(&["en".to_string(), "de".to_string()]);
+        langs_app.focus = Panel::Languages;
+        langs_app.handle_key(press(KeyCode::Char('f')));
+        langs_app.handle_key(press(KeyCode::Char('d')));
+        langs_app.handle_key(press(KeyCode::Enter));
+        langs_app.handle_key(press(KeyCode::Char('f')));
+        langs_app.handle_key(press(KeyCode::Esc));
 
-        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        app.handle_key(press(KeyCode::Char('f')));
-        app.handle_key(press(KeyCode::Char('d')));
-        app.handle_key(press(KeyCode::Enter));
-        assert_eq!(app.selected_lang().as_deref(), Some("de"));
-        app.handle_key(press(KeyCode::Char('f')));
-        app.handle_key(press(KeyCode::Esc));
-
-        assert!(app.search.is_none(), "search is closed");
+        assert!(langs_app.search.is_none(), "search is closed");
         assert_eq!(
-            app.selected_lang().as_deref(),
+            langs_app.selected_lang().as_deref(),
             Some("de"),
             "the selected language survives the search"
         );
@@ -2158,7 +2161,7 @@ mod tests {
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let left = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
 
-        // Cursor goes Name → Length; Enter turns the rule on.
+        // Down moves the cursor from Name to Length; Enter turns the rule on.
         app.handle_key(down);
         app.handle_key(enter);
         assert_eq!(
@@ -2170,37 +2173,22 @@ mod tests {
             "Enter does not close the panel"
         );
 
-        // Enter again inverts it.
         app.handle_key(enter);
         assert_eq!(
             app.key_sort.direction(SortField::Length),
             Some(SortDirection::Descending)
         );
 
-        // Length goes above Name.
         app.handle_key(left);
         assert_eq!(app.key_sort.priority(SortField::Length), Some(1));
         assert_eq!(app.key_sort.priority(SortField::Name), Some(2));
 
-        // Only Esc closes the panel.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
-    }
-
-    #[test]
-    fn sort_panel_esc_closes_and_keeps_changes() {
-        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
-        set_locale("en");
-        let mut app = app(&[]);
-        app.focus = Panel::Keys;
-        app.start_sort_panel();
-
-        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-        assert!(app.key_sort.is_enabled(SortField::Length));
-        assert!(matches!(app.mode, Mode::Normal));
+        assert!(
+            app.key_sort.is_enabled(SortField::Length),
+            "Esc keeps the changes"
+        );
     }
 
     #[test]
@@ -2226,7 +2214,6 @@ mod tests {
             "Enter does not close the picker"
         );
 
-        // Esc closes it.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
     }
@@ -2313,7 +2300,7 @@ mod tests {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         set_locale("en");
         let mut app = app(&["en".to_string()]);
-        app.mode = Mode::OpenChoice(ListState::default().with_selected(Some(2)));
+        app.mode = Mode::OpenChoice(ListState::default().with_selected(Some(3)));
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -2372,6 +2359,29 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_the_open_dialog_keeps_the_menu() {
+        let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
+        set_locale("en");
+        let mut app = app(&["en".to_string()]);
+        app.mode = Mode::OpenChoice(ListState::default().with_selected(Some(1)));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(
+            matches!(app.mode, Mode::OpenChoice(_)),
+            "menu waits for the dialog"
+        );
+        assert!(matches!(app.native, Some(NativeAction::OpenFile)));
+
+        app.native = None;
+        apply_dialog_result(&mut app, NativeAction::OpenFile, None);
+        assert!(
+            matches!(app.mode, Mode::OpenChoice(_)),
+            "a cancelled dialog returns to the menu"
+        );
+    }
+
+    #[test]
     fn opening_another_catalog_asks_about_unsaved_changes() {
         let _guard = crate::i18n::LOCALE_LOCK.lock().unwrap();
         set_locale("en");
@@ -2381,7 +2391,6 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Confirm(ConfirmKind::Open)));
 
-        // Cancel keeps the current catalog.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app.dirty);

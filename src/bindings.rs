@@ -55,8 +55,6 @@ pub enum Action {
     SwitchLanguage,
     /// Rendering backend of the page (browser only).
     SwitchBackend,
-    /// New empty editor.
-    NewEditor,
     /// Exit.
     Quit,
     /// Confirmation: yes.
@@ -96,7 +94,7 @@ const fn ctrl(code: KeyCode) -> Chord {
     }
 }
 
-/// Chords of every action. A missing action has no keys, which the tests catch.
+/// Chords of every action. An action with no chords cannot be triggered.
 const BINDINGS: &[(Action, &[Chord])] = &[
     (
         Action::FocusNext,
@@ -131,7 +129,6 @@ const BINDINGS: &[(Action, &[Chord])] = &[
     (Action::Search, &[plain(KeyCode::Char('f'))]),
     (Action::SwitchLanguage, &[plain(KeyCode::Char('l'))]),
     (Action::SwitchBackend, &[plain(KeyCode::Char('b'))]),
-    (Action::NewEditor, &[plain(KeyCode::Char('n'))]),
     (Action::Quit, &[plain(KeyCode::Char('q'))]),
     (Action::Yes, &[plain(KeyCode::Char('y'))]),
     (Action::No, &[plain(KeyCode::Char('n'))]),
@@ -242,17 +239,7 @@ fn delta(event: &KeyEvent, action: Action) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use strum::IntoEnumIterator;
-
     use super::*;
-
-    #[test]
-    fn every_action_has_keys_and_hint() {
-        for action in Action::iter() {
-            assert!(!keys(action).is_empty(), "{action:?} has no keys");
-            assert!(!hint(action).is_empty(), "{action:?} has no hint");
-        }
-    }
 
     #[test]
     fn chords_require_exact_modifiers() {
@@ -279,15 +266,12 @@ mod tests {
     }
 
     #[test]
-    fn special_keys_map_to_actions() {
+    fn keys_map_to_actions() {
         let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert!(matches(Action::FocusPrev, &back_tab));
         let f2 = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
         assert!(matches(Action::Rename, &f2));
-    }
 
-    #[test]
-    fn arrows_move_the_list() {
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);

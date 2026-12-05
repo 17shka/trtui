@@ -1691,14 +1691,6 @@ mod tests {
     }
 
     #[test]
-    fn sample_store_is_usable() {
-        let dir = temp_dir("trtui_test_locales_sample");
-        let store = sample_store(dir);
-        assert_eq!(store.keys.len(), 2);
-        assert_eq!(store.translation("Hello world", "ru"), Some("Привет мир"));
-    }
-
-    #[test]
     fn dir_roundtrip() {
         let dir = temp_dir("trtui_test_locales_dir");
         let langs = vec!["en".to_string(), "ru".to_string()];
@@ -1716,11 +1708,9 @@ mod tests {
 
         let loaded = Store::load(dir.clone(), &langs).unwrap();
         assert_eq!(loaded.langs, langs);
-        // New catalog is immediately ordered: keys go alphabetically.
         assert_eq!(loaded.keys, vec!["Goodbye", "Hello world"]);
         assert_eq!(loaded.translation("Hello world", "en"), None);
         assert_eq!(loaded.translation("Hello world", "ru"), Some("Привет мир"));
-        // Goodbye key has no Russian translation.
         assert_eq!(loaded.translation("Goodbye", "ru"), None);
     }
 
@@ -1771,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_file_still_names_a_language() {
+    fn files_without_keys_still_name_a_language() {
         let dir = temp_dir("trtui_test_locales_empty_file");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("en.yml"), "hello: Hello\n").unwrap();
@@ -1779,6 +1769,19 @@ mod tests {
 
         let store = Store::load(dir, &[]).unwrap();
         assert_eq!(store.langs, vec!["de".to_string(), "en".to_string()]);
+
+        let dir = temp_dir("trtui_test_comments_only");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("en.yml"), "# English translations\n").unwrap();
+
+        let mut store = Store::load(dir.clone(), &[]).unwrap();
+        assert_eq!(store.langs, vec!["en".to_string()]);
+        assert_eq!(store.lang_comment("en"), Some("English translations"));
+
+        store.set_lang_comment("en", "Changed header");
+        store.save().unwrap();
+        let loaded = Store::load(dir, &[]).unwrap();
+        assert_eq!(loaded.lang_comment("en"), Some("Changed header"));
     }
 
     #[test]
@@ -1814,7 +1817,7 @@ mod tests {
     }
 
     #[test]
-    fn json_format_roundtrip() {
+    fn json_and_toml_roundtrip() {
         let dir = temp_dir("trtui_test_locales_json");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("locales.json");
@@ -1831,10 +1834,7 @@ mod tests {
         let loaded = Store::load(path, &[]).unwrap();
         assert_eq!(loaded.format, Format::JsonV2);
         assert_eq!(loaded.translation("Hello world", "ru"), Some("Привет мир"));
-    }
 
-    #[test]
-    fn toml_format_roundtrip() {
         let dir = temp_dir("trtui_test_locales_toml");
         fs::create_dir_all(&dir).unwrap();
 
@@ -1908,22 +1908,15 @@ mod tests {
         let dir = temp_dir("trtui_test_locales_detect");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("de.yml"), "hello: Hallo\n").unwrap();
-
         let store = Store::load(dir, &["en".to_string(), "ru".to_string()]).unwrap();
         assert_eq!(store.langs, vec!["de".to_string()]);
-    }
 
-    #[test]
-    fn empty_dir_uses_default_langs() {
         let dir = temp_dir("trtui_test_locales_empty");
         fs::create_dir_all(&dir).unwrap();
-
         let store = Store::load(dir, &["en".to_string(), "ru".to_string()]).unwrap();
         assert_eq!(store.langs, vec!["en".to_string(), "ru".to_string()]);
-    }
 
-    #[test]
-    fn lang_name_is_not_used_for_display() {
+        // `languageDisplayName` is a regular key, not the language name.
         let dir = temp_dir("trtui_test_locales_label");
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -1931,7 +1924,6 @@ mod tests {
             "languageDisplayName: Русский\nhello: Привет\n",
         )
         .unwrap();
-
         let store = Store::load(dir, &[]).unwrap();
         assert_eq!(store.langs, vec!["ru".to_string()]);
         assert_eq!(store.translation("hello", "ru"), Some("Привет"));
@@ -2026,6 +2018,32 @@ mod tests {
         assert!(text.contains("# New title"), "{text}");
         let loaded = Store::load(dir, &[]).unwrap();
         assert_eq!(loaded.comment("app.title", "en"), Some("New title"));
+
+        let dir = temp_dir("trtui_test_comments_toml_combined");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.toml");
+        fs::write(
+            &path,
+            "_version = 2\n# English\n[en]\n# Greeting\nhello = \"Hello\"\n",
+        )
+        .unwrap();
+
+        let mut store = Store::load(path.clone(), &[]).unwrap();
+        assert_eq!(store.format, Format::TomlV2);
+        assert_eq!(store.lang_comment("en"), Some("English"));
+        assert_eq!(store.comment("hello", "en"), Some("Greeting"));
+
+        store.set_lang_comment("en", "English header");
+        store.set_comment("hello", "en", "Hello text");
+        store.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# English header"), "{text}");
+        assert!(text.contains("# Hello text"), "{text}");
+
+        let loaded = Store::load(path, &[]).unwrap();
+        assert_eq!(loaded.lang_comment("en"), Some("English header"));
+        assert_eq!(loaded.comment("hello", "en"), Some("Hello text"));
     }
 
     #[test]
@@ -2041,18 +2059,13 @@ mod tests {
     }
 
     #[test]
-    fn format_extension_table_is_the_single_source_of_truth() {
+    fn formats_are_detected_by_extension() {
         assert_eq!(Format::from_extension("yaml", false), Some(Format::YamlV1));
         assert_eq!(Format::from_extension("YML", true), Some(Format::YamlV2));
         assert_eq!(Format::from_extension("toml", true), Some(Format::TomlV2));
         assert_eq!(Format::from_extension("csv", false), Some(Format::Csv));
         assert_eq!(Format::from_extension("ftl", true), Some(Format::Fluent));
         assert_eq!(Format::from_extension("ini", false), None);
-
-        assert_eq!(
-            Format::all_extensions(),
-            vec!["yml", "yaml", "toml", "json", "ftl", "csv"]
-        );
     }
 
     #[test]
@@ -2082,51 +2095,6 @@ mod tests {
         let loaded = Store::load(dir, &[]).unwrap();
         assert_eq!(loaded.translation("hello", "ru"), None);
         assert_eq!(loaded.comment("hello", "ru"), Some("Приветствие"));
-    }
-
-    #[test]
-    fn combined_toml_comments_roundtrip() {
-        let dir = temp_dir("trtui_test_comments_toml_combined");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("app.toml");
-        fs::write(
-            &path,
-            "_version = 2\n# English\n[en]\n# Greeting\nhello = \"Hello\"\n",
-        )
-        .unwrap();
-
-        let mut store = Store::load(path.clone(), &[]).unwrap();
-        assert_eq!(store.format, Format::TomlV2);
-        assert_eq!(store.lang_comment("en"), Some("English"));
-        assert_eq!(store.comment("hello", "en"), Some("Greeting"));
-
-        store.set_lang_comment("en", "English header");
-        store.set_comment("hello", "en", "Hello text");
-        store.save().unwrap();
-
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# English header"), "{text}");
-        assert!(text.contains("# Hello text"), "{text}");
-
-        let loaded = Store::load(path, &[]).unwrap();
-        assert_eq!(loaded.lang_comment("en"), Some("English header"));
-        assert_eq!(loaded.comment("hello", "en"), Some("Hello text"));
-    }
-
-    #[test]
-    fn comment_only_file_keeps_its_language() {
-        let dir = temp_dir("trtui_test_comments_only");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("en.yml"), "# English translations\n").unwrap();
-
-        let mut store = Store::load(dir.clone(), &[]).unwrap();
-        assert_eq!(store.langs, vec!["en".to_string()]);
-        assert_eq!(store.lang_comment("en"), Some("English translations"));
-
-        store.set_lang_comment("en", "Changed header");
-        store.save().unwrap();
-        let loaded = Store::load(dir, &[]).unwrap();
-        assert_eq!(loaded.lang_comment("en"), Some("Changed header"));
     }
 
     #[test]

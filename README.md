@@ -15,10 +15,11 @@ cargo run -- path/to/locale
 
 ## Interface strings
 
-`o` offers three sources: a file, a folder, or the strings the editor's own
-interface is translated with. The last one is read from rust-i18n, which is
-compiled into the binary — the `locales/` folder is never touched. The catalog
-opens without a path, so saving it asks for a new file instead.
+`o` offers four sources: a new empty catalog, a file, a folder, or the strings
+the editor's own interface is translated with. The last one is read from
+rust-i18n, which is compiled into the binary — the `locales/` folder is never
+touched. The catalog opens without a path, so saving it asks for a new file
+instead.
 
 ## Web
 
@@ -50,9 +51,9 @@ back to the next one, with a note in the status line.
 
 ### Files in the browser
 
-Opening and saving work the same way as on the desktop: `o` offers a file, a
-whole folder or the built-in interface strings, `s` writes the catalog in the
-chosen format.
+Opening and saving work the same way as on the desktop: `o` offers a new empty
+catalog, a file, a whole folder or the built-in interface strings, `s` writes
+the catalog in the chosen format.
 
 - Opening a folder uses the browser's folder picker; the files of the folder are
   read into the page and edited exactly like a folder opened on the desktop.
